@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/bsv-regtest/teranode"
 	"github.com/bsv-blockchain/chaos-test/internal/api"
 	"github.com/bsv-blockchain/chaos-test/internal/arcade"
+	"github.com/bsv-blockchain/chaos-test/internal/audit"
 	"github.com/bsv-blockchain/chaos-test/internal/automine"
 	"github.com/bsv-blockchain/chaos-test/internal/chaos"
 	"github.com/bsv-blockchain/chaos-test/internal/walletsvc"
@@ -548,6 +550,40 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 			"backpressure": st.Backpressure, "canceled": st.Canceled,
 			"measuredTps": st.MeasuredTPS, "elapsedSeconds": st.ElapsedSec}, nil
 
+	case "chain_audit":
+		// Every node (default: the whole inventory, SV nodes included) must hold the same block
+		// hash and merkle root at every height from `from` to the lowest tip; with
+		// `arcade: true` the broadcaster's chaintracks must agree too. Returns the report and
+		// leaves the verdict to the step's assertions (e.g. ${audit.divergences} == 0), so a
+		// failing audit still records what it found.
+		var canon audit.Canonical
+		if boolean(w, "arcade") {
+			canon = a.ArcadeCanonicalHashAt
+		}
+		r, err := audit.Chain(ctx, x.auditNodes(w), uint32(num(w, "from", 0)), canon)
+		if err != nil {
+			return nil, err
+		}
+		return report(r, r.Summary())
+	case "proof_audit":
+		// Every transaction in `txids`, or with `source: wallet` every one the wallet tracker
+		// holds that was created since `since` (RFC3339, e.g. "${mark.at}"), must be MINED with a
+		// merkle path that holds on every node's block at that height. `meetsMin` reports whether
+		// the proven share reaches `minProven` (default 1).
+		txs, err := x.auditTxs(w)
+		if err != nil {
+			return nil, err
+		}
+		r, err := audit.Proofs(ctx, txs, a.ArcadeTx, x.auditNodes(w))
+		if err != nil {
+			return nil, err
+		}
+		minProven := num2f(w, "minProven", 1)
+		out, err := report(r, r.Summary())
+		if err == nil {
+			out["meetsMin"] = r.Checked > 0 && r.ProvenRatio() >= minProven
+		}
+		return out, err
 	case "watch":
 		x.e.d.Fleet.Watch(str(w, "txid"), uint32(num(w, "vout", 0)), str(w, "label"))
 		return map[string]any{"ok": true}, nil
@@ -804,6 +840,61 @@ func (x *executor) check(ctx context.Context, name string, w map[string]any, sin
 			return false, fmt.Sprintf("arcade says %q, want %q", row.ArcadeStatus, want)
 		}
 		return true, fmt.Sprintf("wallet=%s arcade=%s", row.WalletStatus, row.ArcadeStatus)
+
+	case "arcade_tx_status":
+		// What arcade (the broadcaster) reports for a transaction submitted to it directly.
+		// `status` may list alternatives ("MINED|IMMUTABLE"); anything else, including
+		// ACCEPTED_BY_NETWORK, is progress and keeps the check polling. `proof: true` also
+		// requires the merkle path to prove the txid against the header merkle root of the
+		// block arcade names, as read from `node` (default A); `block` pins that block.
+		txid := str(w, "txid")
+		rec, err := x.e.d.API.ArcadeTx(ctx, txid)
+		if err != nil {
+			if errors.Is(err, arcade.ErrTxNotFound) {
+				return false, fmt.Sprintf("arcade has no record of %s", short(txid))
+			}
+			return false, err.Error()
+		}
+		detail := fmt.Sprintf("arcade says %s is %s", short(txid), rec.Status)
+		if rec.BlockHash != "" {
+			detail += fmt.Sprintf(" in %s@%d", short(rec.BlockHash), rec.BlockHeight)
+		}
+		if rec.ExtraInfo != "" {
+			detail += " (" + rec.ExtraInfo + ")"
+		}
+		if want := str(w, "status"); want != "" && !slices.Contains(strings.Split(want, "|"), rec.Status) {
+			return false, detail + fmt.Sprintf(", want %s", want)
+		}
+		if want := str(w, "block"); want != "" && rec.BlockHash != want {
+			return false, detail + fmt.Sprintf(", want block %s", short(want))
+		}
+		if !boolean(w, "proof") {
+			return true, detail
+		}
+		if rec.MerklePath == "" {
+			return false, detail + ", no merklePath yet"
+		}
+		root, height, err := arcade.ProofRoot(rec.MerklePath, txid)
+		if err != nil {
+			return false, detail + ": " + err.Error()
+		}
+		ref := str(w, "node")
+		if ref == "" {
+			ref = "A"
+		}
+		node := x.node(ref)
+		var hdr struct {
+			MerkleRoot string `json:"merkleroot"`
+			Height     uint64 `json:"height"`
+		}
+		if err := f.RPC(node).Call(ctx, "getblockheader", []any{rec.BlockHash, true}, &hdr); err != nil {
+			return false, fmt.Sprintf("%s, %s header: %v", detail, node, err)
+		}
+		if root != hdr.MerkleRoot || uint64(height) != hdr.Height {
+			return false, fmt.Sprintf("%s, merklePath proves root %s at height %d but %s has %s at %d",
+				detail, short(root), height, node, short(hdr.MerkleRoot), hdr.Height)
+		}
+		return true, detail + fmt.Sprintf(", proof matches %s's header root %s", node, short(root))
 
 	case "arcade_block_status":
 		// Arcade's own projection of the reorg stream. Polls, because the status converges

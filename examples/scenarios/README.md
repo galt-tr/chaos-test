@@ -131,6 +131,8 @@ what you reference later as `${name.field}`. `node:` fields accept a role or a n
 | `wallet_send_start` | `tps` (float, default 1), `workers`, `shape`, `satoshis`, `outputs`, `to`, `data`, `label`, `durationSeconds`, `autoMineSeconds`, `mineNode`, `mineBlocks` | `running`, `tps`, `workers`, `labels`, `startedAt` |
 | `wallet_send_stop` | `timeoutSeconds` (default 20) | `running`, `draining`, `attempted`, `succeeded`, `failed`, `backpressure`, `canceled`, `measuredTps`, `elapsedSeconds` |
 | `watch` | `txid`, `vout` (0), `label` | `ok`. Adds the output to the fleet UTXO watch list. |
+| `chain_audit` | `nodes` (default: every inventory node, SV nodes included), `from` (0), `arcade` (bool) | `heights`, `from`, `to`, `tips`, `divergences`, `listed`, `staleTips`, `deepestFork`, `summary`. Walks each node from its tip back to `from` over RPC and compares block hash and merkle root at every height up to the lowest tip; with `arcade: true` also arcade's chaintracks. Stale tips from `getchaintips` are counted, not divergences. Assert on the result, e.g. `expr` `${audit.divergences} == 0`. |
+| `proof_audit` | `txids` and/or `source: wallet` with `since` (RFC3339), `nodes`, `minProven` (1) | `checked`, `proven`, `unproven`, `mismatched`, `listed`, `latencyP50`/`P95`/`Max`, `meetsMin`, `summary`. Each tx must be MINED with a merkle path proving it against the block every node holds at that height. `mismatched` > 0 is an integrity failure; `unproven` is a tx without a proof yet. |
 | `wait_for` | `check`, `with: {...}`, `timeout` | the assertion's detail string. Runs one assertion as a blocking step; the step **fails** if it does not pass. |
 
 Notes on the fiddly ones:
@@ -167,6 +169,7 @@ interval is ~0.75s. On a non-pass, `should: true` records a finding; otherwise t
 | `log_count` | `node`, `pattern` (regexp) and/or `contains`, `since` (RFC3339, default step start), `min` (default 1) **or** `max` | with `min`: polls until ≥ `min` matching container-log lines. With `max`: waits the window, then ≤ `max`. |
 | `wallet_balance` | `atLeast` and/or `coinsAtLeast` | wallet balance / spendable-coin count meet the floors |
 | `wallet_tx_status` | `txid`, `wallet` (expected), `arcade` (expected) | the tx's wallet status and/or arcade status match (each checked only if given) |
+| `arcade_tx_status` | `txid`, `status` (e.g. `MINED` or `MINED\|IMMUTABLE`), optional `block`, `proof`, `node` | arcade's status for the tx is one of `status`; with `block`, it is mined in that block; with `proof: true`, its `merklePath` proves the txid against the header merkle root `node` (default `A`) has for that block. `ACCEPTED_BY_NETWORK` and other progress statuses keep polling |
 | `arcade_block_status` | `hash`, `status` | arcade's processing status for the block equals `status` |
 | `arcade_canonical` | `height`, `hash` | arcade's chaintracks has `hash` as the active-chain block at `height` |
 | `expr` | `left`, `right`, `op` (`==` default, `!=`, `contains`) | the string comparison holds (one-shot) |
