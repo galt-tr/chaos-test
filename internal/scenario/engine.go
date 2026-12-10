@@ -497,6 +497,10 @@ func parseDuration(s string, def time.Duration) time.Duration {
 // cleanup heals every partition the run left open so a failed or aborted run does not leave
 // the stack in a chaos state. Set param "cleanup: false" to keep partitions for inspection.
 func (e *Engine) cleanup(r *Run) {
+	// Harness-side only, so closed even when cleanup: false keeps the fleet's state.
+	if e.d.API != nil {
+		e.d.API.CloseArcadeSSE()
+	}
 	r.mu.Lock()
 	keep := false
 	if v, ok := r.Params["cleanup"]; ok {

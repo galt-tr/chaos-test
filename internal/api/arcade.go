@@ -98,6 +98,17 @@ func (s *Server) ArcadeSSEListen(ctx context.Context, token string) (*arcade.SSE
 	return l, nil
 }
 
+// CloseArcadeSSE closes every /events listener. A run's subscriptions end with the run, so a
+// later run's sse_seen cannot read frames from one it did not open.
+func (s *Server) CloseArcadeSSE() {
+	s.sseListenMu.Lock()
+	defer s.sseListenMu.Unlock()
+	for _, l := range s.sseListeners {
+		l.Close()
+	}
+	s.sseListeners = nil
+}
+
 // ArcadeSSE returns the listener opened for token, if any.
 func (s *Server) ArcadeSSE(token string) (*arcade.SSEListener, bool) {
 	s.sseListenMu.Lock()

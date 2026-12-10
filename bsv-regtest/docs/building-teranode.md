@@ -70,7 +70,7 @@ published image can and cannot do in this network:
 - `make build-walletd`: `walletd/Dockerfile`, its own Go module. Image
   `localhost/bsv-regtest/walletd:local`.
 - Pulled: `docker.io/bitcoinsv/bitcoin-sv:1.2.2` (`SVNODE_IMAGE`, a `make gen` setting;
-  per-node `SVNODE_IMAGE_J` in `.env`), `ghcr.io/bsv-blockchain/arcade:latest`
+  per-node `SVNODE_IMAGE_J` in `.env`), `ghcr.io/bsv-blockchain/broadcaster:latest`
   (`ARCADE_IMAGE`), merkle-service at a pinned digest, `ghcr.io/bsv-blockchain/go-wallet-toolbox`,
   `docker.io/library/postgres`, `docker.io/redpandadata/redpanda` (`REDPANDA_IMAGE`) and
   `docker.io/library/busybox` for `make clean`.
