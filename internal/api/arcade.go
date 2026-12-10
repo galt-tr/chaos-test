@@ -65,8 +65,9 @@ func (s *Server) ArcadePolicy(ctx context.Context) (*arcade.Policy, error) {
 const sseLifetime = 20 * time.Minute
 
 // ArcadeSSEListen opens a token-scoped subscription to arcade's /events stream, replacing any
-// earlier listener for the same token, and returns once it is registered.
-func (s *Server) ArcadeSSEListen(token string) (*arcade.SSEListener, error) {
+// earlier listener for the same token, and returns once it is registered. ctx bounds only the
+// setup; the stream itself lives for sseLifetime, past the step that opened it.
+func (s *Server) ArcadeSSEListen(ctx context.Context, token string) (*arcade.SSEListener, error) {
 	if s.d.ArcadeEvents == "" {
 		return nil, errors.New("arcade events URL is not configured in the inventory")
 	}
@@ -77,13 +78,14 @@ func (s *Server) ArcadeSSEListen(token string) (*arcade.SSEListener, error) {
 	if base == nil {
 		base = context.Background()
 	}
-	ctx, cancel := context.WithTimeout(base, sseLifetime)
-	l, err := arcade.ListenSSE(ctx, s.d.ArcadeEvents, token)
+	life, cancel := context.WithTimeout(base, sseLifetime)
+	l, err := arcade.ListenSSE(ctx, life, s.d.ArcadeEvents, token)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	go func() { <-ctx.Done(); cancel() }()
+	// Release the timer when the stream ends early (Close, a replaced listener, arcade gone).
+	go func() { l.Wait(); cancel() }()
 	s.sseListenMu.Lock()
 	defer s.sseListenMu.Unlock()
 	if old, ok := s.sseListeners[token]; ok {

@@ -580,7 +580,7 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 		return map[string]any{"txids": txids, "hops": hops, "first": res.First, "last": res.Last, "depth": len(res.TxIDs),
 			"submitted": res.Submitted, "accepted": res.Accepted, "rejected": rejected, "elapsedMs": res.ElapsedMs}, nil
 	case "sse_listen":
-		l, err := a.ArcadeSSEListen(str(w, "token"))
+		l, err := a.ArcadeSSEListen(ctx, str(w, "token"))
 		if err != nil {
 			return nil, err
 		}
@@ -953,6 +953,11 @@ func (x *executor) check(ctx context.Context, name string, w map[string]any, sin
 		if status == "" {
 			return len(seen) > 0, detail
 		}
+		// before: the first frame at status must precede the first at this one, not merely
+		// both arrive (a RECEIVED pushed after the network verdict is still out of order).
+		if later := str(w, "before"); later != "" {
+			return l.Before(txid, status, later), detail + ", want " + status + " before " + later
+		}
 		return l.Seen(txid, status), detail + ", want " + status
 
 	case "expr":
@@ -1132,11 +1137,11 @@ func arcadeTxMatches(rec *arcade.TxRecord, w map[string]any) (bool, string) {
 		}
 		detail += " extraInfo=" + strconv.Quote(info)
 	}
-	if rec.NextRetryAt != "" {
-		detail += " nextRetryAt=" + rec.NextRetryAt
+	if rec.NextRetryAtPresent {
+		detail += " nextRetryAt=" + strconv.Quote(rec.NextRetryAt)
 	}
-	if rec.MerkleRegisteredAt != "" {
-		detail += " merkleRegisteredAt=" + rec.MerkleRegisteredAt
+	if rec.MerkleRegisteredAtPresent {
+		detail += " merkleRegisteredAt=" + strconv.Quote(rec.MerkleRegisteredAt)
 	}
 	if len(rec.CompetingTxs) > 0 {
 		var cs []string
@@ -1161,7 +1166,8 @@ func arcadeTxMatches(rec *arcade.TxRecord, w map[string]any) (bool, string) {
 	if boolean(w, "extraInfoAbsent") && rec.ExtraInfo != "" {
 		problems = append(problems, "want no extraInfo")
 	}
-	if boolean(w, "nextRetryAtAbsent") && rec.NextRetryAt != "" {
+	// The Absent checks mean "not in the document": a present null or "" still fails them.
+	if boolean(w, "nextRetryAtAbsent") && rec.NextRetryAtPresent {
 		problems = append(problems, "want no nextRetryAt")
 	}
 	// nextRetryAtUnset is the weaker form: no retry is scheduled, whether the field is
@@ -1170,7 +1176,7 @@ func arcadeTxMatches(rec *arcade.TxRecord, w map[string]any) (bool, string) {
 	if boolean(w, "nextRetryAtUnset") && rec.NextRetryAt != "" && rec.NextRetryAt != zeroTime {
 		problems = append(problems, "want no retry scheduled")
 	}
-	if boolean(w, "merkleRegisteredAtAbsent") && rec.MerkleRegisteredAt != "" {
+	if boolean(w, "merkleRegisteredAtAbsent") && rec.MerkleRegisteredAtPresent {
 		problems = append(problems, "want no merkleRegisteredAt")
 	}
 	if want := str(w, "competingTxsContains"); want != "" && !containsStr(rec.CompetingTxs, want) {
