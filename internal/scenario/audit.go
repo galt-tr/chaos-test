@@ -11,22 +11,54 @@ import (
 )
 
 // auditNodes resolves `nodes` (roles or names; default the whole inventory, SV nodes
-// included) to RPC clients for the audit package.
-func (x *executor) auditNodes(w map[string]any) []audit.Node {
-	f := x.e.d.Fleet
+// included) to RPC clients for the audit package. A name that is not a node is an error, not
+// skipped: a typo must not quietly shrink what the audit compares.
+func (x *executor) auditNodes(w map[string]any) ([]audit.Node, error) {
 	var out []audit.Node
 	for _, name := range nodes(x, w, "nodes") {
-		if sv := f.SV(name); sv != nil {
-			out = append(out, audit.Node{Name: name, RPC: sv.RPCClient})
-		} else if rpc := f.RPC(name); rpc != nil {
-			out = append(out, audit.Node{Name: name, RPC: rpc})
+		n, err := x.rpcNode(name)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, nil
+}
+
+// rpcNode resolves a node name to its JSON-RPC client: an SV node's or a teranode's.
+func (x *executor) rpcNode(name string) (audit.Node, error) {
+	f := x.e.d.Fleet
+	if sv := f.SV(name); sv != nil {
+		return audit.Node{Name: name, RPC: sv.RPCClient}, nil
+	}
+	if rpc := f.RPC(name); rpc != nil {
+		return audit.Node{Name: name, RPC: rpc}, nil
+	}
+	return audit.Node{}, fmt.Errorf("%q is not a node with RPC in the inventory", name)
+}
+
+// defaultNode is the node a check reads when the scenario names none: role A when the
+// scenario defines it, otherwise the inventory's first teranode.
+func (x *executor) defaultNode() string {
+	x.r.mu.Lock()
+	n, ok := x.r.Roles["A"]
+	x.r.mu.Unlock()
+	if ok {
+		return n
+	}
+	for _, n := range x.e.d.Inventory.Nodes {
+		if !x.e.d.Fleet.IsSV(n.Name) && x.e.d.Fleet.RPC(n.Name) != nil {
+			return n.Name
 		}
 	}
-	return out
+	return ""
 }
 
 // auditTxs collects the transactions proof_audit checks: `txids`, or with `source: wallet`
 // the wallet tracker's rows sent through the broadcaster and created at or after `since`.
+// Only rows the harness sent through arcade count: rows with no target come from the wallet's
+// ListActions sweep (a wallet_topup's funding tx, say), never went through arcade, and carry
+// the sweep's time as CreatedAt, so `since` cannot place them.
 func (x *executor) auditTxs(w map[string]any) ([]audit.Tx, error) {
 	var txs []audit.Tx
 	if ids, ok := w["txids"].([]any); ok {
@@ -51,7 +83,7 @@ func (x *executor) auditTxs(w map[string]any) ([]audit.Tx, error) {
 	}
 	for _, r := range rows {
 		// An all-zero txid is a send that produced no transaction, not one to audit.
-		if strings.Trim(r.TxID, "0") == "" || (r.Target != "" && r.Target != walletsvc.TargetArcade) {
+		if strings.Trim(r.TxID, "0") == "" || r.Target != walletsvc.TargetArcade {
 			continue
 		}
 		created, err := time.Parse(time.RFC3339, r.CreatedAt)

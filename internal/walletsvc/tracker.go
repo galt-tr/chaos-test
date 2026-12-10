@@ -3,6 +3,7 @@ package walletsvc
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -145,13 +146,9 @@ func (t *Tracker) due(limit int) []string {
 		}
 		cs = append(cs, cand{id, e.lastPolled})
 	}
-	for i := 0; i < len(cs); i++ { // small n; a full sort is not worth the import
-		for j := i + 1; j < len(cs); j++ {
-			if cs[j].at.Before(cs[i].at) {
-				cs[i], cs[j] = cs[j], cs[i]
-			}
-		}
-	}
+	// Up to the tracker's 20000 rows when arcade or merkle-service is paused, under the lock
+	// the send path's Note takes.
+	sort.Slice(cs, func(i, j int) bool { return cs[i].at.Before(cs[j].at) })
 	out := make([]string, 0, limit)
 	for i := 0; i < len(cs) && len(out) < limit; i++ {
 		out = append(out, cs[i].id)

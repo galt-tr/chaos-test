@@ -60,13 +60,13 @@ func (f *fakeNode) Call(_ context.Context, method string, params []any, out any)
 
 func TestChainAgrees(t *testing.T) {
 	nodes := []Node{{"a", newChain(20, 0, "")}, {"b", newChain(20, 0, "")}, {"sv1", newChain(20, 0, "")}}
-	r, err := Chain(context.Background(), nodes, 0, func(_ context.Context, h uint32) (string, error) {
+	r, err := Chain(context.Background(), nodes, 0, broadcaster(20, func(_ context.Context, h uint32) (string, error) {
 		return fmt.Sprintf("%064d", h), nil
-	})
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Divergences != 0 || r.Heights != 21 || r.To != 20 {
+	if r.Divergences != 0 || r.Heights != 21 || r.To != 20 || r.BroadcasterTo != 20 {
 		t.Fatalf("want 21 agreeing heights, got %s", r.Summary())
 	}
 }
@@ -111,17 +111,38 @@ func TestChainLaggingNodeDoesNotHideDivergence(t *testing.T) {
 }
 
 func TestChainBroadcasterDisagrees(t *testing.T) {
-	r, err := Chain(context.Background(), []Node{{"a", newChain(5, 0, "")}}, 0, func(_ context.Context, h uint32) (string, error) {
+	r, err := Chain(context.Background(), []Node{{"a", newChain(5, 0, "")}}, 0, broadcaster(5, func(_ context.Context, h uint32) (string, error) {
 		if h == 3 {
 			return "other", nil
 		}
 		return fmt.Sprintf("%064d", h), nil
-	})
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if r.Divergences != 1 || !strings.Contains(r.Listed[0], "broadcaster") {
 		t.Fatalf("want one broadcaster divergence, got %s", r.Summary())
+	}
+}
+
+func broadcaster(tip uint32, hashAt func(context.Context, uint32) (string, error)) *Broadcaster {
+	return &Broadcaster{Tip: func(context.Context) (uint32, error) { return tip, nil }, HashAt: hashAt}
+}
+
+// A broadcaster a block behind the nodes is compared up to its own tip, not asked for a
+// height it has not reached (which chaintracks answers with an error).
+func TestChainBroadcasterBehind(t *testing.T) {
+	r, err := Chain(context.Background(), []Node{{"a", newChain(5, 0, "")}}, 0, broadcaster(4, func(_ context.Context, h uint32) (string, error) {
+		if h > 4 {
+			return "", fmt.Errorf("no header at %d", h)
+		}
+		return fmt.Sprintf("%064d", h), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Divergences != 0 || r.To != 5 || r.BroadcasterTo != 4 {
+		t.Fatalf("want nodes audited to 5 and the broadcaster to 4, got %s", r.Summary())
 	}
 }
 
@@ -137,6 +158,17 @@ func nodeWithBlock(hash, merkleRoot string) *fakeNode {
 	return &fakeNode{
 		byHash:   map[string]header{hash: {Hash: hash, Height: 1102, MerkleRoot: merkleRoot}},
 		byHeight: map[uint32]string{1102: hash},
+		tip:      hash,
+	}
+}
+
+// nodeAt1101 is a node whose tip is one block below the proof's block.
+func nodeAt1101() *fakeNode {
+	h := strings.Repeat("1", 64)
+	return &fakeNode{
+		byHash:   map[string]header{h: {Hash: h, Height: 1101}},
+		byHeight: map[uint32]string{1101: h},
+		tip:      h,
 	}
 }
 
@@ -180,5 +212,34 @@ func TestProofsMismatchOnOneNode(t *testing.T) {
 		if r.Mismatched != 1 || !strings.Contains(r.Listed[0], "sv1") {
 			t.Fatalf("%s: want a mismatch naming sv1, got %s", name, r.Summary())
 		}
+	}
+}
+
+func TestProofsNeedNodes(t *testing.T) {
+	recs := map[string]*arcade.TxRecord{txID: {TxID: txID, Status: arcade.StatusMined, BlockHash: blockHash, MerklePath: bump}}
+	if _, err := Proofs(context.Background(), []Tx{{ID: txID}}, getter(recs), nil); err == nil {
+		t.Fatal("an audit with no nodes passed instead of failing")
+	}
+}
+
+// The last transactions of a run are often in a block an SV node has not received yet: that
+// node is skipped for the proof, not allowed to abort the audit.
+func TestProofsSkipNodeBehind(t *testing.T) {
+	recs := map[string]*arcade.TxRecord{txID: {TxID: txID, Status: arcade.StatusMined, BlockHash: blockHash, MerklePath: bump}}
+	nodes := []Node{{"a", nodeWithBlock(blockHash, root)}, {"sv1", nodeAt1101()}}
+	r, err := Proofs(context.Background(), []Tx{{ID: txID}}, getter(recs), nodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Proven != 1 || r.Partial != 1 || r.Mismatched != 0 {
+		t.Fatalf("want 1 proven on fewer nodes, got %s", r.Summary())
+	}
+
+	r, err = Proofs(context.Background(), []Tx{{ID: txID}}, getter(recs), []Node{{"sv1", nodeAt1101()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Proven != 0 || r.Unproven != 1 || !strings.Contains(r.Listed[0], "no node has reached") {
+		t.Fatalf("a proof no node could check must not count as proven, got %s", r.Summary())
 	}
 }
