@@ -61,13 +61,11 @@ func (x *executor) defaultNode() string {
 // the sweep's time as CreatedAt, so `since` cannot place them.
 func (x *executor) auditTxs(w map[string]any) ([]audit.Tx, error) {
 	var txs []audit.Tx
-	if ids, ok := w["txids"].([]any); ok {
-		for _, id := range ids {
-			txs = append(txs, audit.Tx{ID: fmt.Sprint(id)})
-		}
+	for _, id := range stringList(w["txids"]) {
+		txs = append(txs, audit.Tx{ID: id})
 	}
 	if str(w, "source") != "wallet" {
-		return txs, nil
+		return nonEmpty(txs, w)
 	}
 	var since time.Time
 	if s := str(w, "since"); s != "" {
@@ -91,6 +89,16 @@ func (x *executor) auditTxs(w map[string]any) ([]audit.Tx, error) {
 			continue
 		}
 		txs = append(txs, audit.Tx{ID: r.TxID, Submitted: created})
+	}
+	return nonEmpty(txs, w)
+}
+
+// nonEmpty fails an audit with nothing to check, which would otherwise report mismatched=0
+// and pass an assertion on it without auditing anything (a `txids` that resolved to nothing,
+// say).
+func nonEmpty(txs []audit.Tx, w map[string]any) ([]audit.Tx, error) {
+	if len(txs) == 0 {
+		return nil, fmt.Errorf("no transactions to audit (txids %v, source %q, since %q)", w["txids"], str(w, "source"), str(w, "since"))
 	}
 	return txs, nil
 }

@@ -18,6 +18,7 @@ type fakeNode struct {
 	byHeight map[uint32]string
 	tip      string
 	tips     []chainTip
+	tipReads int
 }
 
 func newChain(n uint32, fork uint32, tag string) *fakeNode {
@@ -40,6 +41,7 @@ func (f *fakeNode) Call(_ context.Context, method string, params []any, out any)
 	var v any
 	switch method {
 	case "getbestblockhash":
+		f.tipReads++
 		v = f.tip
 	case "getblockheader":
 		h, ok := f.byHash[params[0].(string)]
@@ -154,9 +156,12 @@ const (
 	blockHash = "35e429e778b2d44fc4944c2e479daeb2c54303a676853bf46bb87ea4742467bd"
 )
 
+// minedAt is block 1102's header time in these fixtures.
+var minedAt = time.Date(2026, 11, 3, 8, 4, 0, 0, time.UTC)
+
 func nodeWithBlock(hash, merkleRoot string) *fakeNode {
 	return &fakeNode{
-		byHash:   map[string]header{hash: {Hash: hash, Height: 1102, MerkleRoot: merkleRoot}},
+		byHash:   map[string]header{hash: {Hash: hash, Height: 1102, MerkleRoot: merkleRoot, Time: minedAt.Unix()}},
 		byHeight: map[uint32]string{1102: hash},
 		tip:      hash,
 	}
@@ -182,9 +187,11 @@ func getter(recs map[string]*arcade.TxRecord) GetTx {
 }
 
 func TestProofs(t *testing.T) {
-	submitted := time.Date(2026, 11, 3, 8, 3, 50, 0, time.UTC)
+	submitted := minedAt.Add(-10 * time.Second)
+	// arcade's timestamp is its last update, an hour on for a tx long since IMMUTABLE; the
+	// latency must come from the block's time, not from it.
 	recs := map[string]*arcade.TxRecord{
-		txID:      {TxID: txID, Status: arcade.StatusMined, BlockHash: blockHash, MerklePath: bump, Timestamp: submitted.Add(10 * time.Second).Format(time.RFC3339Nano)},
+		txID:      {TxID: txID, Status: arcade.StatusImmutable, BlockHash: blockHash, MerklePath: bump, Timestamp: minedAt.Add(time.Hour).Format(time.RFC3339Nano)},
 		"pending": {TxID: "pending", Status: arcade.StatusSeenOnNetwork},
 	}
 	good := []Node{{"a", nodeWithBlock(blockHash, root)}, {"sv1", nodeWithBlock(blockHash, root)}}
@@ -241,5 +248,49 @@ func TestProofsSkipNodeBehind(t *testing.T) {
 	}
 	if r.Proven != 0 || r.Unproven != 1 || !strings.Contains(r.Listed[0], "no node has reached") {
 		t.Fatalf("a proof no node could check must not count as proven, got %s", r.Summary())
+	}
+}
+
+// A lagging node's tip is read again once per height it lacks, not once per transaction.
+func TestProofsReadLaggingTipOncePerHeight(t *testing.T) {
+	recs := map[string]*arcade.TxRecord{txID: {TxID: txID, Status: arcade.StatusMined, BlockHash: blockHash, MerklePath: bump}}
+	txs := make([]Tx, 50) // 50 audits of the same tx: one block height, like a busy block
+	for i := range txs {
+		txs[i] = Tx{ID: txID}
+	}
+	behind := nodeAt1101()
+	r, err := Proofs(context.Background(), txs, getter(recs), []Node{{"a", nodeWithBlock(blockHash, root)}, {"sv1", behind}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Proven != 50 || r.Partial != 50 || behind.tipReads != 1 {
+		t.Fatalf("want 50 proven on a alone and sv1's tip read once, got %s and %d reads", r.Summary(), behind.tipReads)
+	}
+}
+
+// An SV node stalled far below the others must not stop the broadcaster being compared at
+// the heights the others hold.
+func TestChainBroadcasterComparedAboveLaggingNode(t *testing.T) {
+	nodes := []Node{{"a", newChain(10, 0, "")}, {"sv1", newChain(2, 0, "")}}
+	r, err := Chain(context.Background(), nodes, 5, broadcaster(10, func(_ context.Context, h uint32) (string, error) {
+		if h == 8 {
+			return "fork", nil
+		}
+		return fmt.Sprintf("%064d", h), nil
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.BroadcasterTo != 10 || r.Divergences != 1 || !strings.Contains(r.Listed[0], "height 8") {
+		t.Fatalf("want the broadcaster's fork at 8 found with sv1 at 2, got %s", r.Summary())
+	}
+}
+
+func TestChainComparingNothingFails(t *testing.T) {
+	if _, err := Chain(context.Background(), []Node{{"a", newChain(10, 0, "")}}, 0, nil); err == nil {
+		t.Fatal("a one-node audit with no broadcaster compared nothing and passed")
+	}
+	if _, err := Chain(context.Background(), []Node{{"a", newChain(10, 0, "")}, {"b", newChain(10, 0, "")}}, 20, nil); err == nil {
+		t.Fatal("an audit from above every tip passed")
 	}
 }

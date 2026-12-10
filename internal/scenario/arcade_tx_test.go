@@ -29,3 +29,22 @@ func TestArcadeTxStatusAlternatives(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusAlternativesTrimAndMerge(t *testing.T) {
+	w := map[string]any{"status": "MINED | IMMUTABLE", "statusIn": []any{"SEEN_ON_NETWORK"}}
+	got := stringList(statusAlternatives(w)["statusIn"])
+	want := []string{"SEEN_ON_NETWORK", "MINED", "IMMUTABLE"}
+	if len(got) != len(want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+	for _, st := range []string{arcade.StatusImmutable, arcade.StatusSeenOnNetwork} {
+		if ok, detail := arcadeTxMatches(&arcade.TxRecord{TxID: "t", Status: st}, statusAlternatives(w)); !ok {
+			t.Errorf("%s should match: %s", st, detail)
+		}
+	}
+}

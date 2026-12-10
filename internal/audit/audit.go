@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/chaos-test/internal/arcade"
@@ -34,6 +35,7 @@ type header struct {
 	Height     uint32 `json:"height"`
 	PrevHash   string `json:"previousblockhash"`
 	MerkleRoot string `json:"merkleroot"`
+	Time       int64  `json:"time"`
 }
 
 type chainTip struct {
@@ -61,6 +63,9 @@ type ChainReport struct {
 	Listed      []string          `json:"listed,omitempty"`
 	StaleTips   int               `json:"staleTips"`
 	DeepestFork uint32            `json:"deepestFork"`
+	// Compared counts the heights held by at least two of the nodes and the broadcaster, the
+	// ones where a divergence could have been seen at all.
+	Compared int `json:"compared"`
 	// BroadcasterTo is the highest height the broadcaster was compared at (0 when it was not
 	// audited or has not reached from).
 	BroadcasterTo uint32 `json:"broadcasterTo,omitempty"`
@@ -75,8 +80,8 @@ func (r *ChainReport) diverge(format string, a ...any) {
 
 // Summary is a one-line account of the report.
 func (r *ChainReport) Summary() string {
-	s := fmt.Sprintf("%d heights (%d-%d) on %d nodes, %d divergence(s), %d stale tip(s), deepest fork %d",
-		r.Heights, r.From, r.To, len(r.Nodes), r.Divergences, r.StaleTips, r.DeepestFork)
+	s := fmt.Sprintf("%d heights (%d-%d, %d compared) on %d nodes, %d divergence(s), %d stale tip(s), deepest fork %d",
+		r.Heights, r.From, r.To, r.Compared, len(r.Nodes), r.Divergences, r.StaleTips, r.DeepestFork)
 	if r.BroadcasterTo > 0 {
 		s += fmt.Sprintf(", broadcaster compared to %d", r.BroadcasterTo)
 	}
@@ -88,8 +93,14 @@ func (r *ChainReport) Summary() string {
 
 // Chain walks each node's chain from its tip back to height from, following previousblockhash
 // (which also proves each chain is linked), and requires the nodes that hold a height to hold
-// the same block hash and merkle root there, up to the highest tip; the broadcaster, when given,
-// must agree up to the lower of the lowest node tip and its own tip.
+// the same block hash and merkle root there, up to the highest tip. The broadcaster, when
+// given, must agree at every height up to its own tip that some node holds. A node or a
+// broadcaster that lags is left out of the heights it has not reached instead of capping the
+// audit, which would hide a divergence between the others above it.
+//
+// An audit that compares nothing is an error, not a pass: a height counts as compared only
+// when at least two of the nodes and the broadcaster hold it.
+//
 // Stale tips from getchaintips are counted, not treated as divergence: a resolved fork is
 // normal; disagreement about the active chain is not.
 func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster) (*ChainReport, error) {
@@ -97,44 +108,42 @@ func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster) (*Cha
 		return nil, errors.New("no nodes to audit")
 	}
 	r := &ChainReport{From: from, Tips: map[string]uint32{}}
-	chains := make([]map[uint32]header, len(nodes))
-	lowest, highest := ^uint32(0), uint32(0)
+	walks, err := walkAll(ctx, nodes, from)
+	if err != nil {
+		return nil, err
+	}
+	highest := uint32(0)
 	for i, n := range nodes {
+		w := walks[i]
 		r.Nodes = append(r.Nodes, n.Name)
-		chain, tip, err := walk(ctx, n, from, r)
-		if err != nil {
-			return nil, err
+		r.Tips[n.Name] = w.tip
+		highest = max(highest, w.tip)
+		for _, msg := range w.breaks {
+			r.diverge("%s", msg)
 		}
-		chains[i], r.Tips[n.Name] = chain, tip
-		lowest, highest = min(lowest, tip), max(highest, tip)
-		if err := forks(ctx, n, r); err != nil {
-			return nil, err
-		}
+		r.StaleTips += w.staleTips
+		r.DeepestFork = max(r.DeepestFork, w.deepestFork)
 	}
 	if highest < from {
-		return r, nil
+		return nil, fmt.Errorf("from %d is above every node's tip (highest %d)", from, highest)
 	}
 	r.To = highest
-	// The broadcaster's chaintracks may lag the same way, so it is compared only at heights it
-	// has reached, read once here: a block it receives during the audit is left for the next.
-	bTo := lowest
+	// The broadcaster's tip is read once, after the walks: a block it receives during the
+	// audit is left for the next one.
+	var bTip uint32
 	if b != nil {
-		tip, err := b.Tip(ctx)
-		if err != nil {
+		if bTip, err = b.Tip(ctx); err != nil {
 			return nil, fmt.Errorf("broadcaster tip: %w", err)
 		}
-		bTo = min(bTo, tip)
 	}
-	// Compare every height among the nodes that hold it: a node that lags is left out of the
-	// heights it has not reached instead of capping the audit, which would hide a divergence
-	// between the others above it.
 	for h := from; h <= highest; h++ {
-		ref, refNode := header{}, ""
+		ref, refNode, holders := header{}, "", 0
 		for i, n := range nodes {
-			got, ok := chains[i][h]
+			got, ok := walks[i].chain[h]
 			if !ok {
 				continue
 			}
+			holders++
 			if refNode == "" {
 				ref, refNode = got, n.Name
 				continue
@@ -145,48 +154,89 @@ func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster) (*Cha
 			}
 		}
 		r.Heights++
-		if b == nil || h > bTo {
-			continue
+		if b != nil && refNode != "" && h <= bTip {
+			c, err := b.HashAt(ctx, h)
+			if err != nil {
+				return nil, fmt.Errorf("broadcaster hash at %d: %w", h, err)
+			}
+			holders++
+			r.BroadcasterTo = h
+			if c != ref.Hash {
+				r.diverge("height %d: broadcaster has %s, %s has %s", h, short(c), refNode, short(ref.Hash))
+			}
 		}
-		c, err := b.HashAt(ctx, h)
-		if err != nil {
-			return nil, fmt.Errorf("broadcaster hash at %d: %w", h, err)
+		if holders >= 2 {
+			r.Compared++
 		}
-		r.BroadcasterTo = h
-		if c != ref.Hash {
-			r.diverge("height %d: broadcaster has %s, %s has %s", h, short(c), refNode, short(ref.Hash))
+	}
+	if r.Compared == 0 {
+		who := strings.Join(r.Nodes, ", ")
+		if b != nil {
+			who += " and the broadcaster"
 		}
+		return nil, fmt.Errorf("nothing to compare from %d: no height is held by two or more of %s", from, who)
 	}
 	return r, nil
 }
 
-func walk(ctx context.Context, n Node, from uint32, r *ChainReport) (map[uint32]header, uint32, error) {
+// nodeWalk is one node's chain as walk read it.
+type nodeWalk struct {
+	chain       map[uint32]header
+	tip         uint32
+	breaks      []string
+	staleTips   int
+	deepestFork uint32
+}
+
+// walkAll walks every node at once: one at a time would take a header round trip per height
+// per node in sequence, and widen the window in which a reorg between two walks reads as a
+// divergence.
+func walkAll(ctx context.Context, nodes []Node, from uint32) ([]nodeWalk, error) {
+	out := make([]nodeWalk, len(nodes))
+	errs := make([]error, len(nodes))
+	var wg sync.WaitGroup
+	for i, n := range nodes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w, err := walk(ctx, n, from)
+			if err == nil {
+				err = forks(ctx, n, &w)
+			}
+			out[i], errs[i] = w, err
+		}()
+	}
+	wg.Wait()
+	return out, errors.Join(errs...)
+}
+
+func walk(ctx context.Context, n Node, from uint32) (nodeWalk, error) {
+	w := nodeWalk{chain: map[uint32]header{}}
 	var hash string
 	if err := n.RPC.Call(ctx, "getbestblockhash", nil, &hash); err != nil {
-		return nil, 0, fmt.Errorf("%s: getbestblockhash: %w", n.Name, err)
+		return w, fmt.Errorf("%s: getbestblockhash: %w", n.Name, err)
 	}
-	chain := map[uint32]header{}
-	var tip uint32
 	for first := true; ; first = false {
 		var h header
 		if err := n.RPC.Call(ctx, "getblockheader", []any{hash, true}, &h); err != nil {
-			return nil, 0, fmt.Errorf("%s: getblockheader %s: %w", n.Name, short(hash), err)
+			return w, fmt.Errorf("%s: getblockheader %s: %w", n.Name, short(hash), err)
 		}
 		if first {
-			tip = h.Height
-		} else if want := tip - uint32(len(chain)); h.Height != want {
-			r.diverge("%s: block %s at height %d is the parent of height %d", n.Name, short(h.Hash), h.Height, want+1)
-			return chain, tip, nil
+			w.tip = h.Height
+		} else if want := w.tip - uint32(len(w.chain)); h.Height != want {
+			w.breaks = append(w.breaks, fmt.Sprintf("%s: block %s at height %d is the parent of height %d",
+				n.Name, short(h.Hash), h.Height, want+1))
+			return w, nil
 		}
-		chain[h.Height] = h
+		w.chain[h.Height] = h
 		if h.Height <= from || h.PrevHash == "" {
-			return chain, tip, nil
+			return w, nil
 		}
 		hash = h.PrevHash
 	}
 }
 
-func forks(ctx context.Context, n Node, r *ChainReport) error {
+func forks(ctx context.Context, n Node, w *nodeWalk) error {
 	var tips []chainTip
 	if err := n.RPC.Call(ctx, "getchaintips", nil, &tips); err != nil {
 		return fmt.Errorf("%s: getchaintips: %w", n.Name, err)
@@ -195,8 +245,8 @@ func forks(ctx context.Context, n Node, r *ChainReport) error {
 		if t.Status == "active" {
 			continue
 		}
-		r.StaleTips++
-		r.DeepestFork = max(r.DeepestFork, t.BranchLen)
+		w.staleTips++
+		w.deepestFork = max(w.deepestFork, t.BranchLen)
 	}
 	return nil
 }
@@ -240,7 +290,7 @@ func (r *ProofReport) Summary() string {
 		s += fmt.Sprintf(" (%d proven on fewer than all nodes, the others behind)", r.Partial)
 	}
 	if r.LatencyP50 != "" {
-		s += fmt.Sprintf("; submit to MINED p50 %s, p95 %s, max %s", r.LatencyP50, r.LatencyP95, r.LatencyMax)
+		s += fmt.Sprintf("; submit to block time p50 %s, p95 %s, max %s (whole seconds)", r.LatencyP50, r.LatencyP95, r.LatencyMax)
 	}
 	if len(r.Listed) > 0 {
 		s += ": " + strings.Join(r.Listed, "; ")
@@ -277,12 +327,20 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 	}
 	canon := map[key]header{}
 	tips := map[string]uint32{}
-	// reached reports whether n holds height, re-reading its tip only when the cached one is
-	// below it, so a node that catches up during the audit is checked from then on.
+	refreshed := map[key]bool{}
+	// reached reports whether n holds height. A node's tip is read again only the first time
+	// a height above the cached one comes up, so a node that catches up during the audit is
+	// checked from then on, and a lagging node costs one tip read per height it lacks, not one
+	// per transaction. (teranode does not implement getblockcount, so a tip read is two calls.)
 	reached := func(n Node, height uint32) (bool, error) {
-		if tip, ok := tips[n.Name]; ok && height <= tip {
+		tip, ok := tips[n.Name]
+		if ok && height <= tip {
 			return true, nil
 		}
+		if refreshed[key{n.Name, height}] {
+			return false, nil
+		}
+		refreshed[key{n.Name, height}] = true
 		tip, err := tipHeight(ctx, n)
 		if err != nil {
 			return false, err
@@ -312,7 +370,7 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 			r.fail(true, "%s: %v", short(tx.ID), err)
 			continue
 		}
-		bad, checked := "", 0
+		bad, checked, minedAt := "", 0, int64(0)
 		for _, n := range nodes {
 			k := key{n.Name, height}
 			h, ok := canon[k]
@@ -330,6 +388,7 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 				canon[k] = h
 			}
 			checked++
+			minedAt = h.Time
 			if h.Hash != rec.BlockHash || h.MerkleRoot != root {
 				bad = fmt.Sprintf("%s: proof for block %s at %d proves root %s, %s has %s (root %s) there",
 					short(tx.ID), short(rec.BlockHash), height, short(root), n.Name, short(h.Hash), short(h.MerkleRoot))
@@ -348,7 +407,9 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 			r.Partial++
 		}
 		r.Proven++
-		if mined, err := time.Parse(time.RFC3339Nano, rec.Timestamp); err == nil && !tx.Submitted.IsZero() && mined.After(tx.Submitted) {
+		// Latency runs to the block's header time, not arcade's record timestamp, which is its
+		// last update (much later for a tx already IMMUTABLE). Both ends are whole seconds.
+		if mined := time.Unix(minedAt, 0); minedAt > 0 && !tx.Submitted.IsZero() && !mined.Before(tx.Submitted) {
 			lat = append(lat, mined.Sub(tx.Submitted))
 		}
 	}

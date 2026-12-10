@@ -552,10 +552,11 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 
 	case "chain_audit":
 		// Every node (default: the whole inventory, SV nodes included) must hold the same block
-		// hash and merkle root at every height from `from` to the lowest tip; with
-		// `arcade: true` the broadcaster's chaintracks must agree too. Returns the report and
-		// leaves the verdict to the step's assertions (e.g. ${audit.divergences} == 0), so a
-		// failing audit still records what it found.
+		// hash and merkle root at every height from `from` up to the highest tip, among the
+		// nodes that hold it; with `arcade: true` the broadcaster's chaintracks must agree too,
+		// up to its own tip. Returns the report and leaves the verdict to the step's assertions
+		// (e.g. ${audit.divergences} == 0), so a failing audit still records what it found; an
+		// audit that could compare nothing fails the step instead.
 		var b *audit.Broadcaster
 		if boolean(w, "arcade") {
 			b = &audit.Broadcaster{Tip: a.ArcadeTipHeight, HashAt: a.ArcadeCanonicalHashAt}
@@ -570,7 +571,8 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 		}
 		return report(r, r.Summary())
 	case "proof_audit":
-		// Every transaction in `txids`, or with `source: wallet` every one the wallet tracker
+		// Every transaction in `txids` (a list or a comma-separated string), or with
+		// `source: wallet` every one the wallet tracker
 		// holds that was created since `since` (RFC3339, e.g. "${mark.at}"), must be MINED with a
 		// merkle path that holds on every node's block at that height. `meetsMin` reports whether
 		// the proven share reaches `minProven` (default 1).
@@ -926,18 +928,28 @@ func (x *executor) check(ctx context.Context, name string, w map[string]any, sin
 		if err != nil {
 			return false, detail + "; " + err.Error()
 		}
+		// The block must be the one the node's active chain holds at the proof's height, not
+		// just a block the node knows: after a reorg arcade can still report MINED in the
+		// stale block with a path for it, and the node still has that block's header.
+		var active string
+		if err := node.RPC.Call(ctx, "getblockhash", []any{height}, &active); err != nil {
+			return false, fmt.Sprintf("%s; %s has no block at %d yet: %v", detail, ref, height, err)
+		}
+		if active != rec.BlockHash {
+			return false, fmt.Sprintf("%s; merklePath is for %s at %d, but %s's active chain has %s there",
+				detail, short(rec.BlockHash), height, ref, short(active))
+		}
 		var hdr struct {
 			MerkleRoot string `json:"merkleroot"`
-			Height     uint64 `json:"height"`
 		}
-		if err := node.RPC.Call(ctx, "getblockheader", []any{rec.BlockHash, true}, &hdr); err != nil {
+		if err := node.RPC.Call(ctx, "getblockheader", []any{active, true}, &hdr); err != nil {
 			return false, fmt.Sprintf("%s; %s header: %v", detail, ref, err)
 		}
-		if root != hdr.MerkleRoot || uint64(height) != hdr.Height {
-			return false, fmt.Sprintf("%s; merklePath proves root %s at height %d but %s has %s at %d",
-				detail, short(root), height, ref, short(hdr.MerkleRoot), hdr.Height)
+		if root != hdr.MerkleRoot {
+			return false, fmt.Sprintf("%s; merklePath proves root %s at height %d but %s has %s there",
+				detail, short(root), height, ref, short(hdr.MerkleRoot))
 		}
-		return true, detail + fmt.Sprintf(", proof matches %s's header root %s", ref, short(root))
+		return true, detail + fmt.Sprintf(", proof matches the root %s of %s's active block at %d", short(root), ref, height)
 
 	case "arcade_block_status":
 		// Arcade's own projection of the reorg stream. Polls, because the status converges
@@ -1218,17 +1230,24 @@ func containsStr(list []string, s string) bool {
 	return false
 }
 
-// statusAlternatives turns arcade_tx_status's `status: "MINED|IMMUTABLE"` into the
-// `statusIn` list arcadeTxMatches takes, so both checks share one matcher. A single status
-// is left as it is.
+// statusAlternatives turns arcade_tx_status's `status: "MINED | IMMUTABLE"` into the
+// `statusIn` list arcadeTxMatches takes, so both checks share one matcher. The alternatives
+// are trimmed and join any explicit `statusIn` (the status must be one of either). A single
+// status is left as it is.
 func statusAlternatives(w map[string]any) map[string]any {
 	want := str(w, "status")
 	if !strings.Contains(want, "|") {
 		return w
 	}
+	in := stringList(w["statusIn"])
+	for _, s := range strings.Split(want, "|") {
+		if s = strings.TrimSpace(s); s != "" && !containsStr(in, s) {
+			in = append(in, s)
+		}
+	}
 	out := maps.Clone(w)
 	delete(out, "status")
-	out["statusIn"] = strings.Split(want, "|")
+	out["statusIn"] = in
 	return out
 }
 
