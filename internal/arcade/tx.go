@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 )
 
@@ -61,6 +62,16 @@ type TxRecord struct {
 	ExtraInfo    string   `json:"extraInfo,omitempty"`
 	CompetingTxs []string `json:"competingTxs,omitempty"`
 	Timestamp    string   `json:"timestamp,omitempty"`
+	RetryCount   int      `json:"retryCount,omitempty"`
+	// NextRetryAt and MerkleRegisteredAt are kept as the raw strings arcade sent. A scenario
+	// asserting that a field is ABSENT needs to tell "not in the document" apart from the Go
+	// zero time serialised as "0001-01-01T00:00:00Z", which a time.Time would collapse.
+	NextRetryAt        string `json:"nextRetryAt,omitempty"`
+	MerkleRegisteredAt string `json:"merkleRegisteredAt,omitempty"`
+	// …Present report whether the key was in the document at all, even as null or "", which
+	// the decoded string cannot tell apart from a missing key.
+	NextRetryAtPresent        bool `json:"-"`
+	MerkleRegisteredAtPresent bool `json:"-"`
 }
 
 // GetTx asks arcade what the network did with a transaction.
@@ -83,12 +94,30 @@ func (c *Client) GetTx(ctx context.Context, txid string) (*TxRecord, error) {
 	if resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("GET /tx/%s: HTTP %d", txid, resp.StatusCode)
 	}
-	var rec TxRecord
-	if err := json.NewDecoder(resp.Body).Decode(&rec); err != nil {
-		return nil, fmt.Errorf("decode tx record: %w", err)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("GET /tx/%s: %w", txid, err)
+	}
+	rec, err := decodeTxRecord(body)
+	if err != nil {
+		return nil, err
 	}
 	if rec.TxID == "" {
 		rec.TxID = txid
 	}
+	return rec, nil
+}
+
+func decodeTxRecord(body []byte) (*TxRecord, error) {
+	var rec TxRecord
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(body, &rec); err != nil {
+		return nil, fmt.Errorf("decode tx record: %w", err)
+	}
+	if err := json.Unmarshal(body, &keys); err != nil {
+		return nil, fmt.Errorf("decode tx record: %w", err)
+	}
+	_, rec.NextRetryAtPresent = keys["nextRetryAt"]
+	_, rec.MerkleRegisteredAtPresent = keys["merkleRegisteredAt"]
 	return &rec, nil
 }
