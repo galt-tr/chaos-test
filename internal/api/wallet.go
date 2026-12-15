@@ -140,6 +140,16 @@ func (s *Server) WalletRows() ([]walletsvc.TxRow, error) {
 	return s.d.Wallet.Tracker().Rows(0), nil
 }
 
+// WalletEvicted reports how many rows the wallet tracker has dropped to stay within its cap,
+// and when the most recently created of them was created.
+func (s *Server) WalletEvicted() (int, time.Time, error) {
+	if err := s.walletOK(); err != nil {
+		return 0, time.Time{}, err
+	}
+	n, newest := s.d.Wallet.Tracker().Evicted()
+	return n, newest, nil
+}
+
 // WalletTxStatus returns wallet truth and network truth for one transaction, freshly fetched.
 func (s *Server) WalletTxStatus(ctx context.Context, txid string) (*walletsvc.TxRow, error) {
 	if err := s.walletOK(); err != nil {

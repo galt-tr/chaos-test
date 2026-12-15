@@ -48,3 +48,17 @@ func TestStatusAlternativesTrimAndMerge(t *testing.T) {
 		}
 	}
 }
+
+// A single status with statusIn is one more alternative, as with "MINED|", not an extra
+// condition no record can meet.
+func TestStatusAlternativesSingleStatusJoinsStatusIn(t *testing.T) {
+	w := map[string]any{"status": "MINED", "statusIn": []any{"IMMUTABLE"}}
+	for _, st := range []string{arcade.StatusMined, arcade.StatusImmutable} {
+		if ok, detail := arcadeTxMatches(&arcade.TxRecord{TxID: "t", Status: st}, statusAlternatives(w)); !ok {
+			t.Errorf("%s should match status MINED with statusIn [IMMUTABLE]: %s", st, detail)
+		}
+	}
+	if ok, _ := arcadeTxMatches(&arcade.TxRecord{TxID: "t", Status: arcade.StatusSeenOnNetwork}, statusAlternatives(w)); ok {
+		t.Error("SEEN_ON_NETWORK matched neither alternative but passed")
+	}
+}

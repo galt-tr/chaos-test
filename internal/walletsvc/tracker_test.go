@@ -174,3 +174,38 @@ func TestRowsEvictsOldest(t *testing.T) {
 		t.Fatalf("want newest-first [c b], got %+v", rows)
 	}
 }
+
+// The ListActions sweep can list an action before the send returns: the send's Note must
+// still mark the row as sent through arcade, or proof_audit skips it.
+func TestNoteFillsRowTheSweepCreated(t *testing.T) {
+	tr := NewTracker(&fakeArcade{}, nopBus{}, 10)
+	tr.SetWalletStatus("a", "unproven")
+	tr.Note("a", "p2pkh", TargetArcade, 1000, "")
+	r, _ := tr.Row("a")
+	if r.Target != TargetArcade || r.Shape != "p2pkh" || r.Satoshis != 1000 || r.WalletStatus != "unproven" {
+		t.Fatalf("want the send's target, shape and amount on the sweep's row, got %+v", r)
+	}
+	// A second Note for a row already sent leaves it alone.
+	tr.Note("a", "other", "teranode1", 1, "completed")
+	if r, _ = tr.Row("a"); r.Target != TargetArcade || r.WalletStatus != "completed" {
+		t.Fatalf("a repeat Note should only update the wallet status, got %+v", r)
+	}
+}
+
+func TestEvictedCountsDroppedRows(t *testing.T) {
+	tr := NewTracker(&fakeArcade{}, nopBus{}, 2)
+	if n, at := tr.Evicted(); n != 0 || !at.IsZero() {
+		t.Fatalf("nothing dropped yet, got %d at %v", n, at)
+	}
+	tr.Note("a", "", TargetArcade, 0, "sending")
+	tr.Note("b", "", TargetArcade, 0, "sending")
+	tr.SetWalletStatus("c", "completed") // the sweep's rows count against the cap too
+	tr.Note("d", "", TargetArcade, 0, "sending")
+	n, at := tr.Evicted()
+	if n != 2 || at.IsZero() {
+		t.Fatalf("want 2 dropped with a time, got %d at %v", n, at)
+	}
+	if rows := tr.Rows(0); len(rows) != 2 {
+		t.Fatalf("want the cap of 2 kept, got %d", len(rows))
+	}
+}

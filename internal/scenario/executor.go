@@ -554,9 +554,11 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 		// Every node (default: the whole inventory, SV nodes included) must hold the same block
 		// hash and merkle root at every height from `from` up to the highest tip, among the
 		// nodes that hold it; with `arcade: true` the broadcaster's chaintracks must agree too,
-		// up to its own tip. Returns the report and leaves the verdict to the step's assertions
-		// (e.g. ${audit.divergences} == 0), so a failing audit still records what it found; an
-		// audit that could compare nothing fails the step instead.
+		// up to its own tip. A height that disagrees is read again after `settle` (default 5s,
+		// 0 to skip) and counts only if it still disagrees. Returns the report and leaves the
+		// verdict to the step's assertions (e.g. ${audit.divergences} == 0), so a failing audit
+		// still records what it found; an audit that could compare nothing fails the step
+		// instead.
 		var b *audit.Broadcaster
 		if boolean(w, "arcade") {
 			b = &audit.Broadcaster{Tip: a.ArcadeTipHeight, HashAt: a.ArcadeCanonicalHashAt}
@@ -565,7 +567,7 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 		if err != nil {
 			return nil, err
 		}
-		r, err := audit.Chain(ctx, ns, uint32(num(w, "from", 0)), b)
+		r, err := audit.Chain(ctx, ns, uint32(num(w, "from", 0)), b, parseDuration(str(w, "settle"), 5*time.Second))
 		if err != nil {
 			return nil, err
 		}
@@ -576,7 +578,7 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 		// holds that was created since `since` (RFC3339, e.g. "${mark.at}"), must be MINED with a
 		// merkle path that holds on every node's block at that height. `meetsMin` reports whether
 		// the proven share reaches `minProven` (default 1).
-		txs, err := x.auditTxs(w)
+		txs, evicted, err := x.auditTxs(w)
 		if err != nil {
 			return nil, err
 		}
@@ -589,9 +591,14 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 			return nil, err
 		}
 		minProven := num2f(w, "minProven", 1)
-		out, err := report(r, r.Summary())
+		summary := r.Summary()
+		if evicted > 0 {
+			summary += fmt.Sprintf(" (truncated: the wallet tracker dropped %d older row(s))", evicted)
+		}
+		out, err := report(r, summary)
 		if err == nil {
 			out["meetsMin"] = r.Checked > 0 && r.ProvenRatio() >= minProven
+			out["truncated"], out["evicted"] = evicted > 0, evicted
 		}
 		return out, err
 	case "watch":
@@ -1232,14 +1239,14 @@ func containsStr(list []string, s string) bool {
 
 // statusAlternatives turns arcade_tx_status's `status: "MINED | IMMUTABLE"` into the
 // `statusIn` list arcadeTxMatches takes, so both checks share one matcher. The alternatives
-// are trimmed and join any explicit `statusIn` (the status must be one of either). A single
-// status is left as it is.
+// are trimmed and join any explicit `statusIn` (the status must be one of either), and so
+// does a single `status` given with `statusIn`. A single status on its own is left as it is.
 func statusAlternatives(w map[string]any) map[string]any {
 	want := str(w, "status")
-	if !strings.Contains(want, "|") {
+	in := stringList(w["statusIn"])
+	if !strings.Contains(want, "|") && (strings.TrimSpace(want) == "" || len(in) == 0) {
 		return w
 	}
-	in := stringList(w["statusIn"])
 	for _, s := range strings.Split(want, "|") {
 		if s = strings.TrimSpace(s); s != "" && !containsStr(in, s) {
 			in = append(in, s)

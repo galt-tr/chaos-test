@@ -46,6 +46,10 @@ type Tracker struct {
 	rows  map[string]*tracked
 	order []string
 	max   int
+	// evicted counts the rows dropped to stay within max, and evictedNewest is when the most
+	// recently created of them was created, so an audit can tell whether its set was cut.
+	evicted       int
+	evictedNewest time.Time
 }
 
 // NewTracker returns a tracker keeping at most max rows.
@@ -63,23 +67,49 @@ func (t *Tracker) Note(txid, shape, target string, sats uint64, walletStatus str
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	now := time.Now()
 	if e, ok := t.rows[txid]; ok {
 		if walletStatus != "" {
 			e.row.WalletStatus = walletStatus
 		}
+		// A ListActions sweep can list the action before the send returns, creating the row
+		// first with no target and the sweep's time. The send is what this row records: fill
+		// it in, or an audit of the transactions sent through arcade would skip it.
+		if e.row.Target == "" {
+			e.row.Shape, e.row.Target, e.row.Satoshis = shape, target, int64(sats)
+			e.row.CreatedAt, e.created = now.UTC().Format(time.RFC3339), now
+		}
 		return
 	}
-	now := time.Now()
 	t.rows[txid] = &tracked{
 		row: TxRow{TxID: txid, Shape: shape, Target: target, Satoshis: int64(sats),
 			WalletStatus: walletStatus, CreatedAt: now.UTC().Format(time.RFC3339)},
 		created: now,
 	}
 	t.order = append(t.order, txid)
+	t.evict()
+}
+
+// evict drops the oldest rows beyond max. Called with mu held.
+func (t *Tracker) evict() {
 	for len(t.order) > t.max {
+		if e, ok := t.rows[t.order[0]]; ok {
+			t.evicted++
+			if e.created.After(t.evictedNewest) {
+				t.evictedNewest = e.created
+			}
+		}
 		delete(t.rows, t.order[0])
 		t.order = t.order[1:]
 	}
+}
+
+// Evicted reports how many rows have been dropped to stay within the cap, and when the most
+// recently created of them was created (zero when none was).
+func (t *Tracker) Evicted() (int, time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.evicted, t.evictedNewest
 }
 
 // SetWalletStatus updates wallet-side truth from a ListActions sweep.
@@ -95,6 +125,7 @@ func (t *Tracker) SetWalletStatus(txid, status string) {
 		e = &tracked{row: TxRow{TxID: txid, CreatedAt: now.UTC().Format(time.RFC3339)}, created: now}
 		t.rows[txid] = e
 		t.order = append(t.order, txid)
+		t.evict()
 	}
 	e.row.WalletStatus = status
 	// Re-evaluate: a wallet status arriving after arcade's can create a divergence on its own

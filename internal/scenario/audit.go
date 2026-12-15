@@ -12,10 +12,17 @@ import (
 
 // auditNodes resolves `nodes` (roles or names; default the whole inventory, SV nodes
 // included) to RPC clients for the audit package. A name that is not a node is an error, not
-// skipped: a typo must not quietly shrink what the audit compares.
+// skipped: a typo must not quietly shrink what the audit compares. A node named twice (a role
+// and its node's name, say) is audited once: a node agrees with itself, so a second copy would
+// make an audit of one node look like a comparison.
 func (x *executor) auditNodes(w map[string]any) ([]audit.Node, error) {
 	var out []audit.Node
+	seen := map[string]bool{}
 	for _, name := range nodes(x, w, "nodes") {
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
 		n, err := x.rpcNode(name)
 		if err != nil {
 			return nil, err
@@ -25,16 +32,13 @@ func (x *executor) auditNodes(w map[string]any) ([]audit.Node, error) {
 	return out, nil
 }
 
-// rpcNode resolves a node name to its JSON-RPC client: an SV node's or a teranode's.
+// rpcNode resolves a node name to its JSON-RPC client. The fleet holds one for every
+// inventory node, SV nodes included: both speak the same wire format.
 func (x *executor) rpcNode(name string) (audit.Node, error) {
-	f := x.e.d.Fleet
-	if sv := f.SV(name); sv != nil {
-		return audit.Node{Name: name, RPC: sv.RPCClient}, nil
-	}
-	if rpc := f.RPC(name); rpc != nil {
+	if rpc := x.e.d.Fleet.RPC(name); rpc != nil {
 		return audit.Node{Name: name, RPC: rpc}, nil
 	}
-	return audit.Node{}, fmt.Errorf("%q is not a node with RPC in the inventory", name)
+	return audit.Node{}, fmt.Errorf("%q is not a node in the inventory", name)
 }
 
 // defaultNode is the node a check reads when the scenario names none: role A when the
@@ -47,7 +51,7 @@ func (x *executor) defaultNode() string {
 		return n
 	}
 	for _, n := range x.e.d.Inventory.Nodes {
-		if !x.e.d.Fleet.IsSV(n.Name) && x.e.d.Fleet.RPC(n.Name) != nil {
+		if !x.e.d.Fleet.IsSV(n.Name) {
 			return n.Name
 		}
 	}
@@ -55,29 +59,53 @@ func (x *executor) defaultNode() string {
 }
 
 // auditTxs collects the transactions proof_audit checks: `txids`, or with `source: wallet`
-// the wallet tracker's rows sent through the broadcaster and created at or after `since`.
-// Only rows the harness sent through arcade count: rows with no target come from the wallet's
-// ListActions sweep (a wallet_topup's funding tx, say), never went through arcade, and carry
-// the sweep's time as CreatedAt, so `since` cannot place them.
-func (x *executor) auditTxs(w map[string]any) ([]audit.Tx, error) {
-	var txs []audit.Tx
+// the wallet tracker's rows sent through the broadcaster and created at or after `since`, each
+// once. Only rows the harness sent through arcade count: rows with no target come from the
+// wallet's ListActions sweep (a wallet_topup's funding tx, say), never went through arcade,
+// and carry the sweep's time as CreatedAt, so `since` cannot place them.
+//
+// The tracker keeps a bounded number of rows. evicted is how many it has dropped when that
+// may have cut into the audited set (no `since`, or a row created at or after it dropped);
+// with a `since`, that is an error, as the window asked for can no longer be audited whole.
+func (x *executor) auditTxs(w map[string]any) (txs []audit.Tx, evicted int, err error) {
+	at := map[string]int{}
+	add := func(t audit.Tx) {
+		if i, ok := at[t.ID]; ok {
+			if txs[i].Submitted.IsZero() {
+				txs[i].Submitted = t.Submitted
+			}
+			return
+		}
+		at[t.ID] = len(txs)
+		txs = append(txs, t)
+	}
 	for _, id := range stringList(w["txids"]) {
-		txs = append(txs, audit.Tx{ID: id})
+		add(audit.Tx{ID: id})
 	}
 	if str(w, "source") != "wallet" {
-		return nonEmpty(txs, w)
+		txs, err = nonEmpty(txs, w)
+		return txs, 0, err
 	}
 	var since time.Time
 	if s := str(w, "since"); s != "" {
 		t, err := time.Parse(time.RFC3339, s)
 		if err != nil {
-			return nil, fmt.Errorf("bad since: %w", err)
+			return nil, 0, fmt.Errorf("bad since: %w", err)
 		}
 		since = t
 	}
+	if n, newest, err := x.e.d.API.WalletEvicted(); err != nil {
+		return nil, 0, err
+	} else if n > 0 && (since.IsZero() || !newest.Before(since)) {
+		if !since.IsZero() {
+			return nil, 0, fmt.Errorf("the wallet tracker dropped %d row(s), the newest created %s, at or after since %s: raise its cap or audit a shorter window",
+				n, newest.UTC().Format(time.RFC3339), str(w, "since"))
+		}
+		evicted = n
+	}
 	rows, err := x.e.d.API.WalletRows()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	for _, r := range rows {
 		// An all-zero txid is a send that produced no transaction, not one to audit.
@@ -88,9 +116,10 @@ func (x *executor) auditTxs(w map[string]any) ([]audit.Tx, error) {
 		if err == nil && created.Before(since) {
 			continue
 		}
-		txs = append(txs, audit.Tx{ID: r.TxID, Submitted: created})
+		add(audit.Tx{ID: r.TxID, Submitted: created})
 	}
-	return nonEmpty(txs, w)
+	txs, err = nonEmpty(txs, w)
+	return txs, evicted, err
 }
 
 // nonEmpty fails an audit with nothing to check, which would otherwise report mismatched=0

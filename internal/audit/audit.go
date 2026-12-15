@@ -7,17 +7,25 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
+	"math"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bsv-blockchain/bsv-regtest/teranode"
 	"github.com/bsv-blockchain/chaos-test/internal/arcade"
 )
 
 // maxListed caps the divergences and failures a report spells out; the counts stay exact.
 const maxListed = 10
+
+// Proofs reads the broadcaster's records fetchWorkers at a time, each call bounded by
+// fetchTimeout: one at a time, a nightly's ~7,000 transactions take most of a step's deadline.
+const (
+	fetchWorkers = 16
+	fetchTimeout = 10 * time.Second
+)
 
 // Caller is a Bitcoin-style JSON-RPC client (teranode and bitcoin-sv speak the same wire format).
 type Caller interface {
@@ -30,18 +38,14 @@ type Node struct {
 	RPC  Caller
 }
 
+// header is getblockheader's verbose answer. teranode.BlockHeader is the asset API's, which
+// carries no merkle root.
 type header struct {
 	Hash       string `json:"hash"`
 	Height     uint32 `json:"height"`
 	PrevHash   string `json:"previousblockhash"`
 	MerkleRoot string `json:"merkleroot"`
 	Time       int64  `json:"time"`
-}
-
-type chainTip struct {
-	Height    uint32 `json:"height"`
-	BranchLen uint32 `json:"branchlen"`
-	Status    string `json:"status"`
 }
 
 // Broadcaster is a third party whose view of the chain is audited alongside the nodes' (the
@@ -61,8 +65,15 @@ type ChainReport struct {
 	Tips        map[string]uint32 `json:"tips"`
 	Divergences int               `json:"divergences"`
 	Listed      []string          `json:"listed,omitempty"`
-	StaleTips   int               `json:"staleTips"`
-	DeepestFork uint32            `json:"deepestFork"`
+	// StaleTips and DeepestFork count the valid forks getchaintips reports that reach from or
+	// above. teranode caches getchaintips for up to 5 minutes (rpc_cache_enabled), so on a
+	// teranode they can miss a fork made in the last few minutes.
+	StaleTips   int    `json:"staleTips"`
+	DeepestFork uint32 `json:"deepestFork"`
+	// Settled counts the heights that disagreed on the first pass and agreed when read again
+	// after the settle delay: a block still propagating, or a tip race the nodes resolved.
+	// They are not divergences.
+	Settled int `json:"settled"`
 	// Compared counts the heights held by at least two of the nodes and the broadcaster, the
 	// ones where a divergence could have been seen at all.
 	Compared int `json:"compared"`
@@ -85,6 +96,9 @@ func (r *ChainReport) Summary() string {
 	if r.BroadcasterTo > 0 {
 		s += fmt.Sprintf(", broadcaster compared to %d", r.BroadcasterTo)
 	}
+	if r.Settled > 0 {
+		s += fmt.Sprintf(", %d height(s) settled on recheck", r.Settled)
+	}
 	if len(r.Listed) > 0 {
 		s += ": " + strings.Join(r.Listed, "; ")
 	}
@@ -98,12 +112,17 @@ func (r *ChainReport) Summary() string {
 // broadcaster that lags is left out of the heights it has not reached instead of capping the
 // audit, which would hide a divergence between the others above it.
 //
+// A height that disagrees is read again after settle (getblockhash, which teranode does not
+// cache), from the nodes that held it and the broadcaster, and counts as a divergence only if
+// it still disagrees: a block still propagating, or a tip race the nodes resolve moments
+// later, is not a split. settle 0 reports the first pass as it is.
+//
 // An audit that compares nothing is an error, not a pass: a height counts as compared only
 // when at least two of the nodes and the broadcaster hold it.
 //
 // Stale tips from getchaintips are counted, not treated as divergence: a resolved fork is
 // normal; disagreement about the active chain is not.
-func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster) (*ChainReport, error) {
+func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster, settle time.Duration) (*ChainReport, error) {
 	if len(nodes) == 0 {
 		return nil, errors.New("no nodes to audit")
 	}
@@ -136,37 +155,41 @@ func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster) (*Cha
 			return nil, fmt.Errorf("broadcaster tip: %w", err)
 		}
 	}
+	// bHash reads the broadcaster at h when it is audited there: it has reached h and some
+	// node holds h to compare it with.
+	bHash := func(h uint32, held int) (string, bool, error) {
+		if b == nil || held == 0 || h > bTip {
+			return "", false, nil
+		}
+		c, err := b.HashAt(ctx, h)
+		if err != nil {
+			return "", false, fmt.Errorf("broadcaster hash at %d: %w", h, err)
+		}
+		return c, true, nil
+	}
+	var split []uint32
+	found := map[uint32][]string{}
 	for h := from; h <= highest; h++ {
-		ref, refNode, holders := header{}, "", 0
+		var hs []held
 		for i, n := range nodes {
-			got, ok := walks[i].chain[h]
-			if !ok {
-				continue
-			}
-			holders++
-			if refNode == "" {
-				ref, refNode = got, n.Name
-				continue
-			}
-			if got.Hash != ref.Hash || got.MerkleRoot != ref.MerkleRoot {
-				r.diverge("height %d: %s has %s (root %s), %s has %s (root %s)", h,
-					refNode, short(ref.Hash), short(ref.MerkleRoot), n.Name, short(got.Hash), short(got.MerkleRoot))
+			if got, ok := walks[i].chain[h]; ok {
+				hs = append(hs, held{n.Name, got})
 			}
 		}
 		r.Heights++
-		if b != nil && refNode != "" && h <= bTip {
-			c, err := b.HashAt(ctx, h)
-			if err != nil {
-				return nil, fmt.Errorf("broadcaster hash at %d: %w", h, err)
-			}
-			holders++
-			r.BroadcasterTo = h
-			if c != ref.Hash {
-				r.diverge("height %d: broadcaster has %s, %s has %s", h, short(c), refNode, short(ref.Hash))
-			}
+		c, withB, err := bHash(h, len(hs))
+		if err != nil {
+			return nil, err
 		}
+		if withB {
+			r.BroadcasterTo = h
+		}
+		msgs, holders := compare(h, hs, c, withB)
 		if holders >= 2 {
 			r.Compared++
+		}
+		if len(msgs) > 0 {
+			split, found[h] = append(split, h), msgs
 		}
 	}
 	if r.Compared == 0 {
@@ -176,7 +199,71 @@ func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster) (*Cha
 		}
 		return nil, fmt.Errorf("nothing to compare from %d: no height is held by two or more of %s", from, who)
 	}
+	if len(split) > 0 && settle > 0 {
+		select {
+		case <-time.After(settle):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		for _, h := range split {
+			var hs []held
+			for i, n := range nodes {
+				if _, ok := walks[i].chain[h]; !ok {
+					continue
+				}
+				got, err := canonicalHeader(ctx, n, h)
+				if err != nil {
+					return nil, fmt.Errorf("recheck: %w", err)
+				}
+				hs = append(hs, held{n.Name, got})
+			}
+			c, withB, err := bHash(h, len(hs))
+			if err != nil {
+				return nil, fmt.Errorf("recheck: %w", err)
+			}
+			if msgs, _ := compare(h, hs, c, withB); len(msgs) > 0 {
+				found[h] = msgs
+			} else {
+				delete(found, h)
+				r.Settled++
+			}
+		}
+	}
+	for _, h := range split {
+		for _, msg := range found[h] {
+			r.diverge("%s", msg)
+		}
+	}
 	return r, nil
+}
+
+// held is the block one node holds at a height.
+type held struct {
+	node string
+	h    header
+}
+
+// compare checks every block held at height against the first, and the broadcaster's hash c
+// (when withB) against the first too. It returns the disagreements and how many hold height.
+func compare(height uint32, hs []held, c string, withB bool) (msgs []string, holders int) {
+	if len(hs) == 0 {
+		return nil, 0
+	}
+	ref := hs[0]
+	for _, o := range hs[1:] {
+		if o.h.Hash != ref.h.Hash || o.h.MerkleRoot != ref.h.MerkleRoot {
+			msgs = append(msgs, fmt.Sprintf("height %d: %s has %s (root %s), %s has %s (root %s)", height,
+				ref.node, short(ref.h.Hash), short(ref.h.MerkleRoot), o.node, short(o.h.Hash), short(o.h.MerkleRoot)))
+		}
+	}
+	holders = len(hs)
+	if withB {
+		holders++
+		if c != ref.h.Hash {
+			msgs = append(msgs, fmt.Sprintf("height %d: broadcaster has %s, %s has %s", height, short(c), ref.node, short(ref.h.Hash)))
+		}
+	}
+	return msgs, holders
 }
 
 // nodeWalk is one node's chain as walk read it.
@@ -201,7 +288,7 @@ func walkAll(ctx context.Context, nodes []Node, from uint32) ([]nodeWalk, error)
 			defer wg.Done()
 			w, err := walk(ctx, n, from)
 			if err == nil {
-				err = forks(ctx, n, &w)
+				err = forks(ctx, n, from, &w)
 			}
 			out[i], errs[i] = w, err
 		}()
@@ -236,13 +323,16 @@ func walk(ctx context.Context, n Node, from uint32) (nodeWalk, error) {
 	}
 }
 
-func forks(ctx context.Context, n Node, w *nodeWalk) error {
-	var tips []chainTip
+// forks counts the node's valid forks whose blocks reach from or above. The active tip is the
+// chain itself; an invalid tip is a block the node refused (an invalidateblock, say) and a
+// headers-only one a chain it never had the blocks for, neither a fork it followed.
+func forks(ctx context.Context, n Node, from uint32, w *nodeWalk) error {
+	var tips []teranode.ChainTip
 	if err := n.RPC.Call(ctx, "getchaintips", nil, &tips); err != nil {
 		return fmt.Errorf("%s: getchaintips: %w", n.Name, err)
 	}
 	for _, t := range tips {
-		if t.Status == "active" {
+		if (t.Status != "valid-fork" && t.Status != "valid-headers") || t.Height < from {
 			continue
 		}
 		w.staleTips++
@@ -268,11 +358,14 @@ type ProofReport struct {
 	Mismatched int `json:"mismatched"`
 	// Partial counts proven transactions that at least one node could not check because it
 	// had not reached the block's height yet; they were checked on every node that had.
-	Partial    int      `json:"partial"`
-	Listed     []string `json:"listed,omitempty"`
-	LatencyP50 string   `json:"latencyP50,omitempty"`
-	LatencyP95 string   `json:"latencyP95,omitempty"`
-	LatencyMax string   `json:"latencyMax,omitempty"`
+	Partial int `json:"partial"`
+	// FetchErrors counts the transactions whose record the broadcaster failed to return
+	// (after one retry); they count as unproven.
+	FetchErrors int      `json:"fetchErrors"`
+	Listed      []string `json:"listed,omitempty"`
+	LatencyP50  string   `json:"latencyP50,omitempty"`
+	LatencyP95  string   `json:"latencyP95,omitempty"`
+	LatencyMax  string   `json:"latencyMax,omitempty"`
 }
 
 // ProvenRatio is the share of checked transactions with a proof that held everywhere.
@@ -288,6 +381,9 @@ func (r *ProofReport) Summary() string {
 	s := fmt.Sprintf("%d tx checked: %d proven, %d unproven, %d mismatched", r.Checked, r.Proven, r.Unproven, r.Mismatched)
 	if r.Partial > 0 {
 		s += fmt.Sprintf(" (%d proven on fewer than all nodes, the others behind)", r.Partial)
+	}
+	if r.FetchErrors > 0 {
+		s += fmt.Sprintf(" (%d unproven because the broadcaster did not answer)", r.FetchErrors)
 	}
 	if r.LatencyP50 != "" {
 		s += fmt.Sprintf("; submit to block time p50 %s, p95 %s, max %s (whole seconds)", r.LatencyP50, r.LatencyP95, r.LatencyMax)
@@ -316,6 +412,9 @@ func (r *ProofReport) fail(mismatch bool, format string, a ...any) {
 // integrity failure. A node that has not reached a proof's height is skipped for that proof
 // (counted in Partial) rather than failing the audit: the last transactions of a run are often
 // in a block an SV node has not received yet.
+//
+// The records are fetched concurrently up front; a fetch that fails twice counts the
+// transaction as unproven (FetchErrors) instead of discarding the whole report.
 func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofReport, error) {
 	if len(nodes) == 0 {
 		return nil, errors.New("no nodes to audit")
@@ -349,15 +448,18 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 		return height <= tip, nil
 	}
 	var lat []time.Duration
-	for _, tx := range txs {
+	recs := fetchAll(ctx, txs, get)
+	for i, tx := range txs {
 		r.Checked++
-		rec, err := get(ctx, tx.ID)
+		rec, err := recs[i].rec, recs[i].err
 		switch {
 		case errors.Is(err, arcade.ErrTxNotFound):
 			r.fail(false, "%s: broadcaster has no record", short(tx.ID))
 			continue
 		case err != nil:
-			return nil, fmt.Errorf("get %s: %w", short(tx.ID), err)
+			r.FetchErrors++
+			r.fail(false, "%s: get: %v", short(tx.ID), err)
+			continue
 		case !arcade.IsGood(rec.Status):
 			r.fail(false, "%s: %s", short(tx.ID), rec.Status)
 			continue
@@ -415,10 +517,53 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 	}
 	if len(lat) > 0 {
 		sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
-		pick := func(p float64) string { return lat[int(p*float64(len(lat)-1))].Round(time.Millisecond).String() }
-		r.LatencyP50, r.LatencyP95, r.LatencyMax = pick(0.5), pick(0.95), slices.Max(lat).Round(time.Millisecond).String()
+		r.LatencyP50, r.LatencyP95 = percentile(lat, 0.5), percentile(lat, 0.95)
+		r.LatencyMax = lat[len(lat)-1].Round(time.Millisecond).String()
 	}
 	return r, nil
+}
+
+// percentile is the nearest-rank percentile of sorted: the smallest value with at least p of
+// the sample at or below it.
+func percentile(sorted []time.Duration, p float64) string {
+	i := max(int(math.Ceil(p*float64(len(sorted))))-1, 0)
+	return sorted[i].Round(time.Millisecond).String()
+}
+
+type fetched struct {
+	rec *arcade.TxRecord
+	err error
+}
+
+// fetchAll reads every transaction's record, fetchWorkers at a time, each call bounded by
+// fetchTimeout and retried once unless the broadcaster said it has no record. Once ctx is done
+// the rest fail at once with its error rather than each waiting out a call.
+func fetchAll(ctx context.Context, txs []Tx, get GetTx) []fetched {
+	out := make([]fetched, len(txs))
+	sem := make(chan struct{}, fetchWorkers)
+	var wg sync.WaitGroup
+	for i, tx := range txs {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			for try := 0; try < 2; try++ {
+				if err := ctx.Err(); err != nil {
+					out[i] = fetched{err: err}
+					return
+				}
+				cctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+				rec, err := get(cctx, tx.ID)
+				cancel()
+				out[i] = fetched{rec, err}
+				if err == nil || errors.Is(err, arcade.ErrTxNotFound) {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return out
 }
 
 func tipHeight(ctx context.Context, n Node) (uint32, error) {
