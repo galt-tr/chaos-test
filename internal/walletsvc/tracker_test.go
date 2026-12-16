@@ -174,3 +174,81 @@ func TestRowsEvictsOldest(t *testing.T) {
 		t.Fatalf("want newest-first [c b], got %+v", rows)
 	}
 }
+
+// The ListActions sweep can list an action before the send returns: the send's Note must
+// still mark the row as sent through arcade, or proof_audit skips it.
+func TestNoteFillsRowTheSweepCreated(t *testing.T) {
+	tr := NewTracker(&fakeArcade{}, nopBus{}, 10)
+	tr.SetWalletStatus("a", "unproven")
+	tr.Note("a", "p2pkh", TargetArcade, 1000, "")
+	r, _ := tr.Row("a")
+	if r.Target != TargetArcade || r.Shape != "p2pkh" || r.Satoshis != 1000 || r.WalletStatus != "unproven" {
+		t.Fatalf("want the send's target, shape and amount on the sweep's row, got %+v", r)
+	}
+	// A second Note for a row already sent leaves it alone.
+	tr.Note("a", "other", "teranode1", 1, "completed")
+	if r, _ = tr.Row("a"); r.Target != TargetArcade || r.WalletStatus != "completed" {
+		t.Fatalf("a repeat Note should only update the wallet status, got %+v", r)
+	}
+}
+
+// Only rows proof_audit would check count as dropped: not the sweep's rows, not failed sends.
+func TestSnapshotCountsDroppedAuditableRows(t *testing.T) {
+	tr := NewTracker(&fakeArcade{}, nopBus{}, 2)
+	if _, n, at := tr.Snapshot(); n != 0 || !at.IsZero() {
+		t.Fatalf("nothing dropped yet, got %d at %v", n, at)
+	}
+	tr.Note("a", "", TargetArcade, 0, "sending")
+	tr.Note("b", "", TargetArcade, 0, "failed") // never broadcast
+	tr.SetWalletStatus("c", "completed")        // a sweep row; it counts against the cap too
+	tr.Note("d", "", TargetArcade, 0, "sending")
+	tr.Note("e", "", TargetArcade, 0, "sending")
+	rows, n, at := tr.Snapshot()
+	if n != 1 || at.IsZero() || at.Nanosecond() != 0 {
+		t.Fatalf("want only a counted as dropped, at a whole second, got %d at %v", n, at)
+	}
+	if len(rows) != 2 || rows[0].TxID != "e" {
+		t.Fatalf("want the cap of 2 kept newest first, got %+v", rows)
+	}
+}
+
+func TestAuditable(t *testing.T) {
+	cases := []struct {
+		row  TxRow
+		want bool
+	}{
+		{TxRow{Target: TargetArcade, WalletStatus: "unproven"}, true},
+		{TxRow{Target: TargetArcade, WalletStatus: "failed"}, false},
+		{TxRow{Target: TargetArcade, WalletStatus: "failed", ArcadeStatus: arcade.StatusMined}, true},
+		{TxRow{Target: "", WalletStatus: "completed"}, false},
+		{TxRow{Target: "teranode1", WalletStatus: "completed"}, false},
+	}
+	for _, c := range cases {
+		if got := Auditable(c.row); got != c.want {
+			t.Errorf("Auditable(%+v) = %v, want %v", c.row, got, c.want)
+		}
+	}
+}
+
+// due keeps the limit oldest-polled rows, oldest first, without sorting them all.
+func TestDueTakesOldestPolled(t *testing.T) {
+	tr := NewTracker(&fakeArcade{}, nopBus{}, 100)
+	base := time.Now()
+	for i := range 20 {
+		id := string(rune('a' + i))
+		tr.Note(id, "", TargetArcade, 0, "sending")
+		// polled in a shuffled order: i*7 mod 20 minutes ago
+		tr.rows[id].lastPolled = base.Add(-time.Duration((i*7)%20) * time.Minute)
+	}
+	tr.rows["r"].row.Terminal = true // the oldest, but terminal rows are never polled
+
+	got := tr.due(3)
+	// polled longest ago: r 19 min (terminal), then o 18, l 17, i 16
+	want := []string{"o", "l", "i"}
+	if len(got) != 3 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] {
+		t.Fatalf("want %v, got %v", want, got)
+	}
+	if got := tr.due(0); len(got) != 0 {
+		t.Fatalf("limit 0 should return nothing, got %v", got)
+	}
+}

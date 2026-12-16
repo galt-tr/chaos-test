@@ -24,6 +24,18 @@ func (s *Server) ArcadeBlockStatus(ctx context.Context, hash string) (*arcade.Bl
 	return s.d.ArcadeClient.BlockStatus(ctx, hash)
 }
 
+// ArcadeTipHeight returns the height arcade's own chaintracks has reached.
+func (s *Server) ArcadeTipHeight(ctx context.Context) (uint32, error) {
+	if s.d.ArcadeClient == nil {
+		return 0, errors.New("arcade is not configured in the inventory")
+	}
+	t, err := s.d.ArcadeClient.Tip(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return t.Height, nil
+}
+
 // ArcadeCanonicalHashAt returns the block arcade's own chaintracks considers canonical at a
 // height.
 func (s *Server) ArcadeCanonicalHashAt(ctx context.Context, height uint32) (string, error) {

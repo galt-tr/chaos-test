@@ -1,8 +1,10 @@
 package walletsvc
 
 import (
+	"container/heap"
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"time"
 
@@ -45,6 +47,11 @@ type Tracker struct {
 	rows  map[string]*tracked
 	order []string
 	max   int
+	// evicted counts the auditable rows (sent through arcade, not a failed send) dropped to
+	// stay within max, and evictedNewest is when the most recently created of them was
+	// created, in whole seconds like CreatedAt, so an audit can tell whether its set was cut.
+	evicted       int
+	evictedNewest time.Time
 }
 
 // NewTracker returns a tracker keeping at most max rows.
@@ -62,23 +69,57 @@ func (t *Tracker) Note(txid, shape, target string, sats uint64, walletStatus str
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	now := time.Now()
 	if e, ok := t.rows[txid]; ok {
 		if walletStatus != "" {
 			e.row.WalletStatus = walletStatus
 		}
+		// A ListActions sweep can list the action before the send returns, creating the row
+		// first with no target and the sweep's time. The send is what this row records: fill
+		// it in, or an audit of the transactions sent through arcade would skip it.
+		if e.row.Target == "" {
+			e.row.Shape, e.row.Target, e.row.Satoshis = shape, target, int64(sats)
+			e.row.CreatedAt, e.created = now.UTC().Format(time.RFC3339), now
+		}
 		return
 	}
-	now := time.Now()
 	t.rows[txid] = &tracked{
 		row: TxRow{TxID: txid, Shape: shape, Target: target, Satoshis: int64(sats),
 			WalletStatus: walletStatus, CreatedAt: now.UTC().Format(time.RFC3339)},
 		created: now,
 	}
 	t.order = append(t.order, txid)
+	t.evict()
+}
+
+// evict drops the oldest rows beyond max. Called with mu held.
+func (t *Tracker) evict() {
 	for len(t.order) > t.max {
+		if e, ok := t.rows[t.order[0]]; ok && Auditable(e.row) {
+			t.evicted++
+			if at := e.created.Truncate(time.Second); at.After(t.evictedNewest) {
+				t.evictedNewest = at
+			}
+		}
 		delete(t.rows, t.order[0])
 		t.order = t.order[1:]
 	}
+}
+
+// Auditable reports whether a row is one proof_audit checks: a transaction the harness sent
+// through arcade, and not a send the wallet reports failed (never broadcast) unless arcade
+// has since reported it mined anyway.
+func Auditable(r TxRow) bool {
+	return r.Target == TargetArcade && (r.WalletStatus != "failed" || arcade.IsGood(r.ArcadeStatus))
+}
+
+// Snapshot returns every row, newest first, together with how many auditable rows have been
+// dropped to stay within the cap and when the most recently created of them was created
+// (zero when none was), all under one lock, so no row can be dropped between the two.
+func (t *Tracker) Snapshot() (rows []TxRow, evicted int, evictedNewest time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.rowsLocked(0), t.evicted, t.evictedNewest
 }
 
 // SetWalletStatus updates wallet-side truth from a ListActions sweep.
@@ -94,6 +135,7 @@ func (t *Tracker) SetWalletStatus(txid, status string) {
 		e = &tracked{row: TxRow{TxID: txid, CreatedAt: now.UTC().Format(time.RFC3339)}, created: now}
 		t.rows[txid] = e
 		t.order = append(t.order, txid)
+		t.evict()
 	}
 	e.row.WalletStatus = status
 	// Re-evaluate: a wallet status arriving after arcade's can create a divergence on its own
@@ -107,6 +149,10 @@ func (t *Tracker) SetWalletStatus(txid, status string) {
 func (t *Tracker) Rows(n int) []TxRow {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	return t.rowsLocked(n)
+}
+
+func (t *Tracker) rowsLocked(n int) []TxRow {
 	if n <= 0 || n > len(t.order) {
 		n = len(t.order)
 	}
@@ -134,29 +180,51 @@ func (t *Tracker) Row(txid string) (TxRow, bool) {
 func (t *Tracker) due(limit int) []string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	type cand struct {
-		id string
-		at time.Time
+	if limit <= 0 {
+		return nil
 	}
-	var cs []cand
+	// Up to the tracker's 20000 rows are non-terminal when arcade or merkle-service is
+	// paused, and this runs under the lock the send path's Note takes: keep only the limit
+	// oldest-polled in a bounded heap (most recently polled on top) instead of sorting all.
+	h := &pollHeap{}
 	for id, e := range t.rows {
 		if e.row.Terminal {
 			continue
 		}
-		cs = append(cs, cand{id, e.lastPolled})
-	}
-	for i := 0; i < len(cs); i++ { // small n; a full sort is not worth the import
-		for j := i + 1; j < len(cs); j++ {
-			if cs[j].at.Before(cs[i].at) {
-				cs[i], cs[j] = cs[j], cs[i]
-			}
+		if h.Len() < limit {
+			heap.Push(h, pollCand{id, e.lastPolled})
+		} else if e.lastPolled.Before((*h)[0].at) {
+			(*h)[0] = pollCand{id, e.lastPolled}
+			heap.Fix(h, 0)
 		}
 	}
-	out := make([]string, 0, limit)
-	for i := 0; i < len(cs) && len(out) < limit; i++ {
-		out = append(out, cs[i].id)
+	cs := []pollCand(*h)
+	sort.Slice(cs, func(i, j int) bool { return cs[i].at.Before(cs[j].at) })
+	out := make([]string, len(cs))
+	for i, c := range cs {
+		out[i] = c.id
 	}
 	return out
+}
+
+type pollCand struct {
+	id string
+	at time.Time
+}
+
+// pollHeap is a max-heap on lastPolled: its top is the most recently polled candidate, the
+// first to give way to an older one.
+type pollHeap []pollCand
+
+func (h pollHeap) Len() int           { return len(h) }
+func (h pollHeap) Less(i, j int) bool { return h[i].at.After(h[j].at) }
+func (h pollHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *pollHeap) Push(x any)        { *h = append(*h, x.(pollCand)) }
+func (h *pollHeap) Pop() any {
+	old := *h
+	x := old[len(old)-1]
+	*h = old[:len(old)-1]
+	return x
 }
 
 // Poll asks arcade about up to limit non-terminal transactions.

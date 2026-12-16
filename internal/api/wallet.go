@@ -132,6 +132,25 @@ func (s *Server) WalletTx(ctx context.Context, req walletsvc.TxRequest) (*wallet
 	return out, nil
 }
 
+// WalletRows lists every transaction the wallet tracker still holds, newest first.
+func (s *Server) WalletRows() ([]walletsvc.TxRow, error) {
+	if err := s.walletOK(); err != nil {
+		return nil, err
+	}
+	return s.d.Wallet.Tracker().Rows(0), nil
+}
+
+// WalletSnapshot returns every row the wallet tracker holds, newest first, with how many
+// auditable rows it has dropped to stay within its cap and when the most recently created
+// of them was created, read together.
+func (s *Server) WalletSnapshot() ([]walletsvc.TxRow, int, time.Time, error) {
+	if err := s.walletOK(); err != nil {
+		return nil, 0, time.Time{}, err
+	}
+	rows, n, newest := s.d.Wallet.Tracker().Snapshot()
+	return rows, n, newest, nil
+}
+
 // WalletTxStatus returns wallet truth and network truth for one transaction, freshly fetched.
 func (s *Server) WalletTxStatus(ctx context.Context, txid string) (*walletsvc.TxRow, error) {
 	if err := s.walletOK(); err != nil {

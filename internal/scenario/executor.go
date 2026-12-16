@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/bsv-regtest/teranode"
 	"github.com/bsv-blockchain/chaos-test/internal/api"
 	"github.com/bsv-blockchain/chaos-test/internal/arcade"
+	"github.com/bsv-blockchain/chaos-test/internal/audit"
 	"github.com/bsv-blockchain/chaos-test/internal/automine"
 	"github.com/bsv-blockchain/chaos-test/internal/chaos"
 	"github.com/bsv-blockchain/chaos-test/internal/walletsvc"
@@ -203,6 +206,23 @@ func str(m map[string]any, k string) string {
 	return ""
 }
 
+// height reads a block height (default 0) and rejects one outside uint32, so a negative
+// value (e.g. "${tip.height} - 10" early in a chain) is reported as such instead of wrapping
+// to about 4.29e9.
+func height(m map[string]any, k string) (uint32, error) {
+	if v, ok := m[k]; ok && v != nil {
+		n, ok := toInt(v)
+		if !ok {
+			return 0, fmt.Errorf("%s: %v is not a whole number", k, v)
+		}
+		if n < 0 || n > math.MaxUint32 {
+			return 0, fmt.Errorf("%s: %d is not a block height", k, n)
+		}
+		return uint32(n), nil
+	}
+	return 0, nil
+}
+
 func num(m map[string]any, k string, def int64) int64 {
 	if v, ok := m[k]; ok {
 		if n, ok := toInt(v); ok {
@@ -280,7 +300,9 @@ func (x *executor) runStep(ctx context.Context, st Step, sinceEvent uint64) Step
 	defer cancel()
 	out, err := x.action(sctx, st.Action, w)
 	if err != nil {
-		res.Status, res.Error = "failed", err.Error()
+		// An action can return what it got before failing (an audit stopped part way); keep it
+		// in the record.
+		res.Status, res.Error, res.Output = "failed", err.Error(), out
 		return res
 	}
 	res.Output = out
@@ -548,6 +570,66 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 			"backpressure": st.Backpressure, "canceled": st.Canceled,
 			"measuredTps": st.MeasuredTPS, "elapsedSeconds": st.ElapsedSec}, nil
 
+	case "chain_audit":
+		// Every node (default: the whole inventory, SV nodes included) must hold the same block
+		// hash and merkle root at every height from `from` up to the highest tip, among the
+		// nodes that hold it; with `arcade: true` the broadcaster's chaintracks must agree too,
+		// up to its own tip. A height that disagrees is read again after `settle` (default 5s,
+		// 0 to skip) and counts only if it still disagrees. Returns the report and leaves the
+		// verdict to the step's assertions (e.g. ${audit.divergences} == 0), so a failing audit
+		// still records what it found; an audit that could compare nothing fails the step
+		// instead.
+		var b *audit.Broadcaster
+		if boolean(w, "arcade") {
+			b = &audit.Broadcaster{Tip: a.ArcadeTipHeight, HashAt: a.ArcadeCanonicalHashAt}
+		}
+		ns, err := x.auditNodes(w)
+		if err != nil {
+			return nil, err
+		}
+		from, err := height(w, "from")
+		if err != nil {
+			return nil, err
+		}
+		r, err := audit.Chain(ctx, ns, from, b, parseDuration(str(w, "settle"), 5*time.Second))
+		if err != nil {
+			return nil, err
+		}
+		return report(r, r.Summary())
+	case "proof_audit":
+		// Every transaction in `txids` (a list or a comma-separated string), or with
+		// `source: wallet` every one the wallet tracker
+		// holds that was created since `since` (RFC3339, e.g. "${mark.at}"), must be MINED with a
+		// merkle path that holds on every node's block at that height. `meetsMin` reports whether
+		// the proven share reaches `minProven` (default 1). An audit a node stopped part way
+		// fails the step but still records the report of what it checked.
+		txs, set, err := x.auditTxs(w)
+		if err != nil {
+			return nil, err
+		}
+		ns, err := x.auditNodes(w)
+		if err != nil {
+			return nil, err
+		}
+		r, perr := audit.Proofs(ctx, txs, a.ArcadeTx, ns)
+		if r == nil {
+			return nil, perr
+		}
+		minProven := num2f(w, "minProven", 1)
+		summary := r.Summary()
+		if set.failed > 0 {
+			summary += fmt.Sprintf(" (%d failed send(s) skipped)", set.failed)
+		}
+		if set.evicted > 0 {
+			summary += fmt.Sprintf(" (truncated: the wallet tracker dropped %d older row(s))", set.evicted)
+		}
+		out, err := report(r, summary)
+		if err != nil {
+			return nil, err
+		}
+		out["meetsMin"] = r.Checked > 0 && r.ProvenRatio() >= minProven && perr == nil
+		out["truncated"], out["evicted"], out["failedSends"] = set.evicted > 0, set.evicted, set.failed
+		return out, perr
 	case "watch":
 		x.e.d.Fleet.Watch(str(w, "txid"), uint32(num(w, "vout", 0)), str(w, "label"))
 		return map[string]any{"ok": true}, nil
@@ -839,6 +921,48 @@ func (x *executor) check(ctx context.Context, name string, w map[string]any, sin
 		}
 		return true, fmt.Sprintf("wallet=%s arcade=%s", row.WalletStatus, row.ArcadeStatus)
 
+	case "arcade_tx_status":
+		// arcade_tx plus the proof: the record is matched by arcadeTxMatches, where `status`
+		// may also list alternatives ("MINED|IMMUTABLE"); anything else, including
+		// ACCEPTED_BY_NETWORK, is progress and keeps the check polling. `block` pins the block
+		// arcade names, and `proof: true` requires the merkle path to prove the txid against
+		// that block's header merkle root as read from `node` (default: role A, else the first
+		// teranode).
+		txid := str(w, "txid")
+		rec, err := x.e.d.API.ArcadeTx(ctx, txid)
+		if err != nil {
+			if errors.Is(err, arcade.ErrTxNotFound) {
+				return false, "arcade has no record of " + short(txid)
+			}
+			return false, err.Error()
+		}
+		ok, detail := arcadeTxMatches(rec, statusAlternatives(w))
+		if rec.BlockHash != "" {
+			detail += fmt.Sprintf(" in %s@%d", short(rec.BlockHash), rec.BlockHeight)
+		}
+		if !ok {
+			return false, detail
+		}
+		if want := str(w, "block"); want != "" && rec.BlockHash != want {
+			return false, detail + fmt.Sprintf("; want block %s", short(want))
+		}
+		if !boolean(w, "proof") {
+			return true, detail
+		}
+		ref := x.defaultNode()
+		if n := str(w, "node"); n != "" {
+			ref = x.node(n)
+		}
+		node, err := x.rpcNode(ref)
+		if err != nil {
+			return false, detail + "; " + err.Error()
+		}
+		ok, why := audit.ProveOn(ctx, node, txid, rec)
+		if !ok {
+			return false, detail + "; " + why
+		}
+		return true, detail + ", " + why
+
 	case "arcade_block_status":
 		// Arcade's own projection of the reorg stream. Polls, because the status converges
 		// asynchronously after a reorg.
@@ -1116,6 +1240,27 @@ func containsStr(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// statusAlternatives turns arcade_tx_status's `status: "MINED | IMMUTABLE"` into the
+// `statusIn` list arcadeTxMatches takes, so both checks share one matcher. The alternatives
+// are trimmed and join any explicit `statusIn` (the status must be one of either), and so
+// does a single `status` given with `statusIn`. A single status on its own is left as it is.
+func statusAlternatives(w map[string]any) map[string]any {
+	want := str(w, "status")
+	in := stringList(w["statusIn"])
+	if !strings.Contains(want, "|") && (strings.TrimSpace(want) == "" || len(in) == 0) {
+		return w
+	}
+	for _, s := range strings.Split(want, "|") {
+		if s = strings.TrimSpace(s); s != "" && !containsStr(in, s) {
+			in = append(in, s)
+		}
+	}
+	out := maps.Clone(w)
+	delete(out, "status")
+	out["statusIn"] = in
+	return out
 }
 
 // zeroTime is how arcade serialises an unset time.Time field.
