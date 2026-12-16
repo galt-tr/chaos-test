@@ -148,24 +148,34 @@ func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster, settl
 	}
 	r.To = highest
 	// The broadcaster's tip is read once, after the walks: a block it receives during the
-	// audit is left for the next one.
+	// audit is left for the next one. It is audited at every height up to that tip that some
+	// node holds; those reads are independent, so they run fetchWorkers at a time.
 	var bTip uint32
+	bHashes := map[uint32]string{}
 	if b != nil {
 		if bTip, err = b.Tip(ctx); err != nil {
 			return nil, fmt.Errorf("broadcaster tip: %w", err)
 		}
-	}
-	// bHash reads the broadcaster at h when it is audited there: it has reached h and some
-	// node holds h to compare it with.
-	bHash := func(h uint32, held int) (string, bool, error) {
-		if b == nil || held == 0 || h > bTip {
-			return "", false, nil
+		var hs []uint32
+		for h := from; h <= min(highest, bTip); h++ {
+			if holders(walks, h) > 0 {
+				hs = append(hs, h)
+			}
 		}
-		c, err := b.HashAt(ctx, h)
+		got := make([]string, len(hs))
+		err := parallel(len(hs), func(i int) (err error) {
+			got[i], err = b.HashAt(ctx, hs[i])
+			if err != nil {
+				err = fmt.Errorf("broadcaster hash at %d: %w", hs[i], err)
+			}
+			return err
+		})
 		if err != nil {
-			return "", false, fmt.Errorf("broadcaster hash at %d: %w", h, err)
+			return nil, err
 		}
-		return c, true, nil
+		for i, h := range hs {
+			bHashes[h] = got[i]
+		}
 	}
 	var split []uint32
 	found := map[uint32][]string{}
@@ -177,10 +187,7 @@ func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster, settl
 			}
 		}
 		r.Heights++
-		c, withB, err := bHash(h, len(hs))
-		if err != nil {
-			return nil, err
-		}
+		c, withB := bHashes[h]
 		if withB {
 			r.BroadcasterTo = h
 		}
@@ -206,24 +213,15 @@ func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster, settl
 			return nil, ctx.Err()
 		}
 		for _, h := range split {
-			var hs []held
-			for i, n := range nodes {
-				if _, ok := walks[i].chain[h]; !ok {
-					continue
-				}
-				got, err := canonicalHeader(ctx, n, h)
-				if err != nil {
-					return nil, fmt.Errorf("recheck: %w", err)
-				}
-				hs = append(hs, held{n.Name, got})
-			}
-			c, withB, err := bHash(h, len(hs))
-			if err != nil {
-				return nil, fmt.Errorf("recheck: %w", err)
-			}
-			if msgs, _ := compare(h, hs, c, withB); len(msgs) > 0 {
+			msgs, err := recheck(ctx, nodes, walks, h, b, bHashes)
+			switch {
+			case err != nil:
+				// A node that cannot answer for h now (it reorged below h, was invalidated, or
+				// was stopped) settles nothing: the first pass stands, with the reason.
+				found[h][0] += fmt.Sprintf(" (recheck failed, first pass kept: %v)", err)
+			case len(msgs) > 0:
 				found[h] = msgs
-			} else {
+			default:
 				delete(found, h)
 				r.Settled++
 			}
@@ -237,30 +235,122 @@ func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster, settl
 	return r, nil
 }
 
+// recheck reads height h again from the nodes that held it on the first pass, and from the
+// broadcaster when it was compared there, and compares them as the first pass did.
+func recheck(ctx context.Context, nodes []Node, walks []nodeWalk, h uint32, b *Broadcaster, bHashes map[uint32]string) ([]string, error) {
+	var hs []held
+	for i, n := range nodes {
+		if _, ok := walks[i].chain[h]; !ok {
+			continue
+		}
+		got, err := canonicalHeader(ctx, n, h)
+		if err != nil {
+			return nil, err
+		}
+		hs = append(hs, held{n.Name, got})
+	}
+	c, withB := bHashes[h]
+	if withB {
+		var err error
+		if c, err = b.HashAt(ctx, h); err != nil {
+			return nil, fmt.Errorf("broadcaster hash at %d: %w", h, err)
+		}
+	}
+	msgs, _ := compare(h, hs, c, withB)
+	return msgs, nil
+}
+
+// holders counts the nodes whose walk holds height h.
+func holders(walks []nodeWalk, h uint32) int {
+	n := 0
+	for _, w := range walks {
+		if _, ok := w.chain[h]; ok {
+			n++
+		}
+	}
+	return n
+}
+
+// parallel runs fn for 0..n-1, fetchWorkers at a time, and returns the first error.
+func parallel(n int, fn func(i int) error) error {
+	errs := make([]error, n)
+	sem := make(chan struct{}, fetchWorkers)
+	var wg sync.WaitGroup
+	for i := range n {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			errs[i] = fn(i)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // held is the block one node holds at a height.
 type held struct {
 	node string
 	h    header
 }
 
-// compare checks every block held at height against the first, and the broadcaster's hash c
-// (when withB) against the first too. It returns the disagreements and how many hold height.
+// compare checks the blocks held at height, and the broadcaster's hash c when withB, against
+// the block most of them hold, so the count and the blame do not depend on the order the
+// nodes are listed in: one forked node is one divergence whichever position it has. Only a
+// node's block can be the reference; the broadcaster's hash adds a vote to the block it
+// matches. A tie goes to the block listed first. It returns the disagreements and how many
+// hold height.
 func compare(height uint32, hs []held, c string, withB bool) (msgs []string, holders int) {
 	if len(hs) == 0 {
 		return nil, 0
 	}
-	ref := hs[0]
-	for _, o := range hs[1:] {
-		if o.h.Hash != ref.h.Hash || o.h.MerkleRoot != ref.h.MerkleRoot {
+	type block struct{ hash, root string }
+	votes := map[block]int{}
+	var order []block
+	for _, o := range hs {
+		k := block{o.h.Hash, o.h.MerkleRoot}
+		if votes[k] == 0 {
+			order = append(order, k)
+		}
+		votes[k]++
+	}
+	if withB {
+		for _, k := range order {
+			if k.hash == c {
+				votes[k]++
+				break
+			}
+		}
+	}
+	ref := order[0]
+	for _, k := range order[1:] {
+		if votes[k] > votes[ref] {
+			ref = k
+		}
+	}
+	var refNodes []string
+	for _, o := range hs {
+		if (block{o.h.Hash, o.h.MerkleRoot}) == ref {
+			refNodes = append(refNodes, o.node)
+		}
+	}
+	who := strings.Join(refNodes, ", ")
+	for _, o := range hs {
+		if (block{o.h.Hash, o.h.MerkleRoot}) != ref {
 			msgs = append(msgs, fmt.Sprintf("height %d: %s has %s (root %s), %s has %s (root %s)", height,
-				ref.node, short(ref.h.Hash), short(ref.h.MerkleRoot), o.node, short(o.h.Hash), short(o.h.MerkleRoot)))
+				o.node, short(o.h.Hash), short(o.h.MerkleRoot), who, short(ref.hash), short(ref.root)))
 		}
 	}
 	holders = len(hs)
 	if withB {
 		holders++
-		if c != ref.h.Hash {
-			msgs = append(msgs, fmt.Sprintf("height %d: broadcaster has %s, %s has %s", height, short(c), ref.node, short(ref.h.Hash)))
+		if c != ref.hash {
+			msgs = append(msgs, fmt.Sprintf("height %d: broadcaster has %s, %s has %s", height, short(c), who, short(ref.hash)))
 		}
 	}
 	return msgs, holders
@@ -361,11 +451,14 @@ type ProofReport struct {
 	Partial int `json:"partial"`
 	// FetchErrors counts the transactions whose record the broadcaster failed to return
 	// (after one retry); they count as unproven.
-	FetchErrors int      `json:"fetchErrors"`
-	Listed      []string `json:"listed,omitempty"`
-	LatencyP50  string   `json:"latencyP50,omitempty"`
-	LatencyP95  string   `json:"latencyP95,omitempty"`
-	LatencyMax  string   `json:"latencyMax,omitempty"`
+	FetchErrors int `json:"fetchErrors"`
+	// Aborted says why the audit stopped early (a node that could not be asked, or the step's
+	// deadline); the counts cover the transactions checked before that.
+	Aborted    string   `json:"aborted,omitempty"`
+	Listed     []string `json:"listed,omitempty"`
+	LatencyP50 string   `json:"latencyP50,omitempty"`
+	LatencyP95 string   `json:"latencyP95,omitempty"`
+	LatencyMax string   `json:"latencyMax,omitempty"`
 }
 
 // ProvenRatio is the share of checked transactions with a proof that held everywhere.
@@ -387,6 +480,9 @@ func (r *ProofReport) Summary() string {
 	}
 	if r.LatencyP50 != "" {
 		s += fmt.Sprintf("; submit to block time p50 %s, p95 %s, max %s (whole seconds)", r.LatencyP50, r.LatencyP95, r.LatencyMax)
+	}
+	if r.Aborted != "" {
+		s += "; " + r.Aborted
 	}
 	if len(r.Listed) > 0 {
 		s += ": " + strings.Join(r.Listed, "; ")
@@ -414,7 +510,9 @@ func (r *ProofReport) fail(mismatch bool, format string, a ...any) {
 // in a block an SV node has not received yet.
 //
 // The records are fetched concurrently up front; a fetch that fails twice counts the
-// transaction as unproven (FetchErrors) instead of discarding the whole report.
+// transaction as unproven (FetchErrors) instead of discarding the whole report. A node that
+// cannot be asked stops the audit, since going on without it could pass a proof it would
+// reject, but the report of what was checked until then is returned with the error.
 func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofReport, error) {
 	if len(nodes) == 0 {
 		return nil, errors.New("no nodes to audit")
@@ -448,6 +546,12 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 		return height <= tip, nil
 	}
 	var lat []time.Duration
+	abort := func(err error) (*ProofReport, error) {
+		r.Checked-- // the transaction being checked when it stopped
+		r.Aborted = fmt.Sprintf("stopped after %d of %d tx: %v", r.Checked, len(txs), err)
+		r.latency(lat)
+		return r, err
+	}
 	recs := fetchAll(ctx, txs, get)
 	for i, tx := range txs {
 		r.Checked++
@@ -467,7 +571,7 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 			r.fail(false, "%s: %s without a merklePath", short(tx.ID), rec.Status)
 			continue
 		}
-		root, height, err := arcade.ProofRoot(rec.MerklePath, tx.ID)
+		root, height, err := claim(rec, tx.ID)
 		if err != nil {
 			r.fail(true, "%s: %v", short(tx.ID), err)
 			continue
@@ -479,21 +583,19 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 			if !ok {
 				in, err := reached(n, height)
 				if err != nil {
-					return nil, err
+					return abort(err)
 				}
 				if !in {
 					continue
 				}
 				if h, err = canonicalHeader(ctx, n, height); err != nil {
-					return nil, err
+					return abort(err)
 				}
 				canon[k] = h
 			}
 			checked++
 			minedAt = h.Time
-			if h.Hash != rec.BlockHash || h.MerkleRoot != root {
-				bad = fmt.Sprintf("%s: proof for block %s at %d proves root %s, %s has %s (root %s) there",
-					short(tx.ID), short(rec.BlockHash), height, short(root), n.Name, short(h.Hash), short(h.MerkleRoot))
+			if bad = disagrees(tx.ID, rec, root, height, n.Name, h); bad != "" {
 				break
 			}
 		}
@@ -515,12 +617,66 @@ func Proofs(ctx context.Context, txs []Tx, get GetTx, nodes []Node) (*ProofRepor
 			lat = append(lat, mined.Sub(tx.Submitted))
 		}
 	}
-	if len(lat) > 0 {
-		sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
-		r.LatencyP50, r.LatencyP95 = percentile(lat, 0.5), percentile(lat, 0.95)
-		r.LatencyMax = lat[len(lat)-1].Round(time.Millisecond).String()
-	}
+	r.latency(lat)
 	return r, nil
+}
+
+// latency fills in the latency percentiles from the proven transactions' latencies.
+func (r *ProofReport) latency(lat []time.Duration) {
+	if len(lat) == 0 {
+		return
+	}
+	sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+	r.LatencyP50, r.LatencyP95 = percentile(lat, 0.5), percentile(lat, 0.95)
+	r.LatencyMax = lat[len(lat)-1].Round(time.Millisecond).String()
+}
+
+// claim decodes rec's merkle path for txid: the root it proves and its height. A path that
+// does not decode, does not lead from txid, or sits at another height than the record's block
+// is wrong, whatever the nodes hold.
+func claim(rec *arcade.TxRecord, txid string) (root string, height uint32, err error) {
+	if root, height, err = arcade.ProofRoot(rec.MerklePath, txid); err != nil {
+		return "", 0, err
+	}
+	if rec.BlockHeight != 0 && rec.BlockHeight != uint64(height) {
+		return "", 0, fmt.Errorf("merklePath is at height %d but the record has block %s at %d",
+			height, short(rec.BlockHash), rec.BlockHeight)
+	}
+	return root, height, nil
+}
+
+// disagrees says why h, the block node holds on its active chain at height, does not bear out
+// the claim that txid is in rec.BlockHash under root, or "" when it does.
+func disagrees(txid string, rec *arcade.TxRecord, root string, height uint32, node string, h header) string {
+	if h.Hash == rec.BlockHash && h.MerkleRoot == root {
+		return ""
+	}
+	return fmt.Sprintf("%s: proof for block %s at %d proves root %s, %s has %s (root %s) there",
+		short(txid), short(rec.BlockHash), height, short(root), node, short(h.Hash), short(h.MerkleRoot))
+}
+
+// ProveOn makes the check Proofs makes on each node for one transaction on one node: rec's
+// merkle path for txid must sit at rec's block height and prove the merkle root of the block
+// n's active chain holds at that height, which must be rec.BlockHash. After a reorg arcade
+// can still report MINED in the stale block with a path for it, and the node still has that
+// block's header, so a block the node merely knows is not enough. ok is false, with the
+// reason, when the proof does not hold or n has no block at that height yet.
+func ProveOn(ctx context.Context, n Node, txid string, rec *arcade.TxRecord) (ok bool, detail string) {
+	if rec.MerklePath == "" {
+		return false, "no merklePath yet"
+	}
+	root, height, err := claim(rec, txid)
+	if err != nil {
+		return false, err.Error()
+	}
+	h, err := canonicalHeader(ctx, n, height)
+	if err != nil {
+		return false, fmt.Sprintf("%s has no block at %d yet: %v", n.Name, height, err)
+	}
+	if bad := disagrees(txid, rec, root, height, n.Name, h); bad != "" {
+		return false, bad
+	}
+	return true, fmt.Sprintf("proof matches the root %s of %s's active block at %d", short(root), n.Name, height)
 }
 
 // percentile is the nearest-rank percentile of sorted: the smallest value with at least p of

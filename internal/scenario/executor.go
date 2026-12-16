@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -205,6 +206,23 @@ func str(m map[string]any, k string) string {
 	return ""
 }
 
+// height reads a block height (default 0) and rejects one outside uint32, so a negative
+// value (e.g. "${tip.height} - 10" early in a chain) is reported as such instead of wrapping
+// to about 4.29e9.
+func height(m map[string]any, k string) (uint32, error) {
+	if v, ok := m[k]; ok && v != nil {
+		n, ok := toInt(v)
+		if !ok {
+			return 0, fmt.Errorf("%s: %v is not a whole number", k, v)
+		}
+		if n < 0 || n > math.MaxUint32 {
+			return 0, fmt.Errorf("%s: %d is not a block height", k, n)
+		}
+		return uint32(n), nil
+	}
+	return 0, nil
+}
+
 func num(m map[string]any, k string, def int64) int64 {
 	if v, ok := m[k]; ok {
 		if n, ok := toInt(v); ok {
@@ -282,7 +300,9 @@ func (x *executor) runStep(ctx context.Context, st Step, sinceEvent uint64) Step
 	defer cancel()
 	out, err := x.action(sctx, st.Action, w)
 	if err != nil {
-		res.Status, res.Error = "failed", err.Error()
+		// An action can return what it got before failing (an audit stopped part way); keep it
+		// in the record.
+		res.Status, res.Error, res.Output = "failed", err.Error(), out
 		return res
 	}
 	res.Output = out
@@ -567,7 +587,11 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 		if err != nil {
 			return nil, err
 		}
-		r, err := audit.Chain(ctx, ns, uint32(num(w, "from", 0)), b, parseDuration(str(w, "settle"), 5*time.Second))
+		from, err := height(w, "from")
+		if err != nil {
+			return nil, err
+		}
+		r, err := audit.Chain(ctx, ns, from, b, parseDuration(str(w, "settle"), 5*time.Second))
 		if err != nil {
 			return nil, err
 		}
@@ -577,8 +601,9 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 		// `source: wallet` every one the wallet tracker
 		// holds that was created since `since` (RFC3339, e.g. "${mark.at}"), must be MINED with a
 		// merkle path that holds on every node's block at that height. `meetsMin` reports whether
-		// the proven share reaches `minProven` (default 1).
-		txs, evicted, err := x.auditTxs(w)
+		// the proven share reaches `minProven` (default 1). An audit a node stopped part way
+		// fails the step but still records the report of what it checked.
+		txs, set, err := x.auditTxs(w)
 		if err != nil {
 			return nil, err
 		}
@@ -586,21 +611,25 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 		if err != nil {
 			return nil, err
 		}
-		r, err := audit.Proofs(ctx, txs, a.ArcadeTx, ns)
-		if err != nil {
-			return nil, err
+		r, perr := audit.Proofs(ctx, txs, a.ArcadeTx, ns)
+		if r == nil {
+			return nil, perr
 		}
 		minProven := num2f(w, "minProven", 1)
 		summary := r.Summary()
-		if evicted > 0 {
-			summary += fmt.Sprintf(" (truncated: the wallet tracker dropped %d older row(s))", evicted)
+		if set.failed > 0 {
+			summary += fmt.Sprintf(" (%d failed send(s) skipped)", set.failed)
+		}
+		if set.evicted > 0 {
+			summary += fmt.Sprintf(" (truncated: the wallet tracker dropped %d older row(s))", set.evicted)
 		}
 		out, err := report(r, summary)
-		if err == nil {
-			out["meetsMin"] = r.Checked > 0 && r.ProvenRatio() >= minProven
-			out["truncated"], out["evicted"] = evicted > 0, evicted
+		if err != nil {
+			return nil, err
 		}
-		return out, err
+		out["meetsMin"] = r.Checked > 0 && r.ProvenRatio() >= minProven && perr == nil
+		out["truncated"], out["evicted"], out["failedSends"] = set.evicted > 0, set.evicted, set.failed
+		return out, perr
 	case "watch":
 		x.e.d.Fleet.Watch(str(w, "txid"), uint32(num(w, "vout", 0)), str(w, "label"))
 		return map[string]any{"ok": true}, nil
@@ -920,13 +949,6 @@ func (x *executor) check(ctx context.Context, name string, w map[string]any, sin
 		if !boolean(w, "proof") {
 			return true, detail
 		}
-		if rec.MerklePath == "" {
-			return false, detail + "; no merklePath yet"
-		}
-		root, height, err := arcade.ProofRoot(rec.MerklePath, txid)
-		if err != nil {
-			return false, detail + ": " + err.Error()
-		}
 		ref := x.defaultNode()
 		if n := str(w, "node"); n != "" {
 			ref = x.node(n)
@@ -935,28 +957,11 @@ func (x *executor) check(ctx context.Context, name string, w map[string]any, sin
 		if err != nil {
 			return false, detail + "; " + err.Error()
 		}
-		// The block must be the one the node's active chain holds at the proof's height, not
-		// just a block the node knows: after a reorg arcade can still report MINED in the
-		// stale block with a path for it, and the node still has that block's header.
-		var active string
-		if err := node.RPC.Call(ctx, "getblockhash", []any{height}, &active); err != nil {
-			return false, fmt.Sprintf("%s; %s has no block at %d yet: %v", detail, ref, height, err)
+		ok, why := audit.ProveOn(ctx, node, txid, rec)
+		if !ok {
+			return false, detail + "; " + why
 		}
-		if active != rec.BlockHash {
-			return false, fmt.Sprintf("%s; merklePath is for %s at %d, but %s's active chain has %s there",
-				detail, short(rec.BlockHash), height, ref, short(active))
-		}
-		var hdr struct {
-			MerkleRoot string `json:"merkleroot"`
-		}
-		if err := node.RPC.Call(ctx, "getblockheader", []any{active, true}, &hdr); err != nil {
-			return false, fmt.Sprintf("%s; %s header: %v", detail, ref, err)
-		}
-		if root != hdr.MerkleRoot {
-			return false, fmt.Sprintf("%s; merklePath proves root %s at height %d but %s has %s there",
-				detail, short(root), height, ref, short(hdr.MerkleRoot))
-		}
-		return true, detail + fmt.Sprintf(", proof matches the root %s of %s's active block at %d", short(root), ref, height)
+		return true, detail + ", " + why
 
 	case "arcade_block_status":
 		// Arcade's own projection of the reorg stream. Polls, because the status converges

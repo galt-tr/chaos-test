@@ -62,3 +62,20 @@ func TestStatusAlternativesSingleStatusJoinsStatusIn(t *testing.T) {
 		t.Error("SEEN_ON_NETWORK matched neither alternative but passed")
 	}
 }
+
+func TestHeightRejectsNegative(t *testing.T) {
+	for _, v := range []any{int64(-10), "-10", float64(-1), int64(1) << 33, "abc"} {
+		if _, err := height(map[string]any{"from": v}, "from"); err == nil {
+			t.Errorf("from %v: want an error", v)
+		}
+	}
+	for v, want := range map[any]uint32{nil: 0, "400": 400, float64(12): 12} {
+		m := map[string]any{}
+		if v != nil {
+			m["from"] = v
+		}
+		if got, err := height(m, "from"); err != nil || got != want {
+			t.Errorf("from %v: got %d, %v, want %d", v, got, err, want)
+		}
+	}
+}

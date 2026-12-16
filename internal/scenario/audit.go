@@ -58,16 +58,28 @@ func (x *executor) defaultNode() string {
 	return ""
 }
 
+// txSet is what auditTxs found besides the transactions themselves.
+type txSet struct {
+	// evicted is how many auditable rows the tracker's cap dropped, when that may have cut
+	// into the audited set (no `since`).
+	evicted int
+	// failed is how many rows in the window were skipped as failed sends.
+	failed int
+}
+
 // auditTxs collects the transactions proof_audit checks: `txids`, or with `source: wallet`
 // the wallet tracker's rows sent through the broadcaster and created at or after `since`, each
 // once. Only rows the harness sent through arcade count: rows with no target come from the
 // wallet's ListActions sweep (a wallet_topup's funding tx, say), never went through arcade,
-// and carry the sweep's time as CreatedAt, so `since` cannot place them.
+// and carry the sweep's time as CreatedAt, so `since` cannot place them. A send the wallet
+// reports failed was never broadcast, so it is skipped (and counted) unless arcade has
+// reported it mined anyway.
 //
-// The tracker keeps a bounded number of rows. evicted is how many it has dropped when that
-// may have cut into the audited set (no `since`, or a row created at or after it dropped);
-// with a `since`, that is an error, as the window asked for can no longer be audited whole.
-func (x *executor) auditTxs(w map[string]any) (txs []audit.Tx, evicted int, err error) {
+// The tracker keeps a bounded number of rows. With a `since`, an auditable row created at or
+// after it having been dropped is an error, as the window asked for can no longer be audited
+// whole; without one, the drop is reported. The rows and the drop count are read under one
+// lock, and the times compared in whole seconds, as CreatedAt and `since` are.
+func (x *executor) auditTxs(w map[string]any) (txs []audit.Tx, set txSet, err error) {
 	at := map[string]int{}
 	add := func(t audit.Tx) {
 		if i, ok := at[t.ID]; ok {
@@ -84,28 +96,25 @@ func (x *executor) auditTxs(w map[string]any) (txs []audit.Tx, evicted int, err 
 	}
 	if str(w, "source") != "wallet" {
 		txs, err = nonEmpty(txs, w)
-		return txs, 0, err
+		return txs, set, err
 	}
 	var since time.Time
 	if s := str(w, "since"); s != "" {
 		t, err := time.Parse(time.RFC3339, s)
 		if err != nil {
-			return nil, 0, fmt.Errorf("bad since: %w", err)
+			return nil, set, fmt.Errorf("bad since: %w", err)
 		}
-		since = t
+		since = t.Truncate(time.Second)
 	}
-	if n, newest, err := x.e.d.API.WalletEvicted(); err != nil {
-		return nil, 0, err
-	} else if n > 0 && (since.IsZero() || !newest.Before(since)) {
-		if !since.IsZero() {
-			return nil, 0, fmt.Errorf("the wallet tracker dropped %d row(s), the newest created %s, at or after since %s: raise its cap or audit a shorter window",
-				n, newest.UTC().Format(time.RFC3339), str(w, "since"))
-		}
-		evicted = n
-	}
-	rows, err := x.e.d.API.WalletRows()
+	rows, n, newest, err := x.e.d.API.WalletSnapshot()
 	if err != nil {
-		return nil, 0, err
+		return nil, set, err
+	}
+	if n > 0 && since.IsZero() {
+		set.evicted = n
+	} else if n > 0 && !newest.Before(since) {
+		return nil, set, fmt.Errorf("the wallet tracker dropped %d row(s) sent through arcade, the newest created %s, at or after since %s: raise its cap or audit a shorter window",
+			n, newest.UTC().Format(time.RFC3339), str(w, "since"))
 	}
 	for _, r := range rows {
 		// An all-zero txid is a send that produced no transaction, not one to audit.
@@ -116,10 +125,14 @@ func (x *executor) auditTxs(w map[string]any) (txs []audit.Tx, evicted int, err 
 		if err == nil && created.Before(since) {
 			continue
 		}
+		if !walletsvc.Auditable(r) {
+			set.failed++
+			continue
+		}
 		add(audit.Tx{ID: r.TxID, Submitted: created})
 	}
 	txs, err = nonEmpty(txs, w)
-	return txs, evicted, err
+	return txs, set, err
 }
 
 // nonEmpty fails an audit with nothing to check, which would otherwise report mismatched=0

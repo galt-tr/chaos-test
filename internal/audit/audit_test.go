@@ -22,6 +22,7 @@ type fakeNode struct {
 	tip      string
 	tips     []teranode.ChainTip
 	tipReads int
+	fail     string // a method that errors, as a stopped or invalidated node would
 }
 
 func newChain(n uint32, fork uint32, tag string) *fakeNode {
@@ -42,6 +43,9 @@ func newChain(n uint32, fork uint32, tag string) *fakeNode {
 
 func (f *fakeNode) Call(_ context.Context, method string, params []any, out any) error {
 	var v any
+	if method == f.fail {
+		return fmt.Errorf("%s: connection refused", method)
+	}
 	switch method {
 	case "getbestblockhash":
 		f.tipReads++
@@ -417,5 +421,85 @@ func TestPercentileNearestRank(t *testing.T) {
 	}
 	if p := percentile(hundred, 0.95); p != "1m35s" {
 		t.Fatalf("p95 of 1..100s is 95s, got %s", p)
+	}
+}
+
+// A node that stops answering after the records were fetched stops the audit, which still
+// returns the report with why it stopped.
+func TestProofsLateNodeErrorKeepsReport(t *testing.T) {
+	recs := map[string]*arcade.TxRecord{txID: {TxID: txID, Status: arcade.StatusMined, BlockHash: blockHash, MerklePath: bump}}
+	down := nodeWithBlock(blockHash, root)
+	down.fail = "getblockhash"
+	r, err := Proofs(context.Background(), []Tx{{ID: txID}, {ID: "gone"}}, getter(recs), []Node{{"a", nodeWithBlock(blockHash, root)}, {"sv1", down}})
+	if err == nil || r == nil {
+		t.Fatalf("want an error and a report, got %v, %v", r, err)
+	}
+	if r.Checked != 0 || !strings.Contains(r.Aborted, "stopped after 0 of 2") || !strings.Contains(r.Summary(), "connection refused") {
+		t.Fatalf("want the stop recorded, got %s", r.Summary())
+	}
+}
+
+func TestProveOn(t *testing.T) {
+	good := &arcade.TxRecord{TxID: txID, Status: arcade.StatusMined, BlockHash: blockHash, BlockHeight: 1102, MerklePath: bump}
+	if ok, why := ProveOn(context.Background(), Node{"a", nodeWithBlock(blockHash, root)}, txID, good); !ok {
+		t.Fatalf("want the proof to hold: %s", why)
+	}
+	wrongHeight := *good
+	wrongHeight.BlockHeight = 1101
+	stale := Node{"a", nodeWithBlock(strings.Repeat("e", 64), root)} // the active chain has another block at 1102
+	behind := Node{"a", nodeAt1101()}
+	behind.RPC.(*fakeNode).byHeight = map[uint32]string{} // getblockhash 1102 has nothing
+	behind.RPC.(*fakeNode).fail = "getblockhash"
+	cases := map[string]struct {
+		n    Node
+		rec  *arcade.TxRecord
+		want string
+	}{
+		"path at another height than the record": {Node{"a", nodeWithBlock(blockHash, root)}, &wrongHeight, "at height 1102 but the record has"},
+		"stale block":                            {stale, good, "a has eeeeeeeeeeee"},
+		"node not there yet":                     {behind, good, "has no block at 1102"},
+		"no path":                                {Node{"a", nodeWithBlock(blockHash, root)}, &arcade.TxRecord{TxID: txID, Status: arcade.StatusMined}, "no merklePath"},
+	}
+	for name, c := range cases {
+		ok, why := ProveOn(context.Background(), c.n, txID, c.rec)
+		if ok || !strings.Contains(why, c.want) {
+			t.Errorf("%s: want a failure containing %q, got %v %q", name, c.want, ok, why)
+		}
+	}
+}
+
+// The count and the blame must not depend on where the forked node is listed.
+func TestChainDivergenceIndependentOfNodeOrder(t *testing.T) {
+	agree := func(_ context.Context, h uint32) (string, error) { return fmt.Sprintf("%064d", h), nil }
+	for _, order := range [][]string{{"c", "a", "b"}, {"a", "b", "c"}, {"a", "c", "b"}} {
+		var nodes []Node
+		for _, name := range order {
+			if name == "c" {
+				nodes = append(nodes, Node{name, newChain(20, 15, "cccc")})
+			} else {
+				nodes = append(nodes, Node{name, newChain(20, 0, "")})
+			}
+		}
+		r, err := Chain(context.Background(), nodes, 0, broadcaster(20, agree), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Divergences != 6 || !strings.HasPrefix(r.Listed[0], "height 15: c has") {
+			t.Fatalf("order %v: want 6 divergences blaming c, got %s", order, r.Summary())
+		}
+	}
+}
+
+// A node that cannot answer the recheck (stopped, or reorged below the height) settles
+// nothing: the split from the first pass is reported, with why the recheck failed.
+func TestChainRecheckFailureKeepsSplit(t *testing.T) {
+	c := newChain(5, 5, "cccc")
+	c.fail = "getblockhash"
+	r, err := Chain(context.Background(), []Node{{"a", newChain(5, 0, "")}, {"c", c}}, 0, nil, time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Divergences != 1 || r.Settled != 0 || !strings.Contains(r.Listed[0], "recheck failed") {
+		t.Fatalf("want the split kept with the recheck failure, got %s", r.Summary())
 	}
 }
