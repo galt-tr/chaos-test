@@ -181,18 +181,56 @@ func (s *Server) Logs(ctx context.Context, node string, opt chaos.LogOptions) (c
 	return s.d.Runtime.Logs(ctx, n.Container, opt)
 }
 
-// Chaos pauses, unpauses, stops or starts a node's container, or a service's (arcade,
-// merkle-service, ...) when the name is a key of the inventory's services with a container.
-func (s *Server) Chaos(ctx context.Context, node, action string) error {
-	name, container := node, ""
+// container resolves a node name, or a key of the inventory's services with a container
+// (arcade, merkle-service, kafka, aerospike-N, ...), to its display name and container.
+func (s *Server) container(node string) (name, container string, err error) {
 	if n, err := s.node(node); err == nil {
-		name, container = n.Name, n.Container
+		return n.Name, n.Container, nil
 	} else if svc, ok := s.d.Inventory.Services[node]; ok && svc.Container != "" {
-		container = svc.Container
+		return node, svc.Container, nil
 	} else {
+		return "", "", err
+	}
+}
+
+// coverFlushWait is how long a coverage flush gets before the process is killed.
+const coverFlushWait = 3 * time.Second
+
+// flushCoverage asks a coverage-instrumented teranode (built with the coverflush tag, see
+// teranode's coverflush.go) to write its counters, so a SIGKILL loses at most what ran in
+// the last few seconds. Other containers are left alone: on them SIGUSR2 may mean something
+// else or nothing.
+func (s *Server) flushCoverage(ctx context.Context, container string) {
+	labels, err := s.d.Runtime.Labels(ctx, container)
+	if err != nil || !strings.Contains(","+labels["org.bsv.teranode.build-tags"]+",", ",coverflush,") {
+		return
+	}
+	if s.d.Runtime.Signal(ctx, container, "USR2") == nil {
+		select {
+		case <-time.After(coverFlushWait):
+		case <-ctx.Done():
+		}
+	}
+}
+
+// Exec runs a command inside a node's or service's container.
+func (s *Server) Exec(ctx context.Context, node string, cmd []string) (chaos.ExecResult, error) {
+	_, container, err := s.container(node)
+	if err != nil {
+		return chaos.ExecResult{}, err
+	}
+	return s.d.Runtime.Exec(ctx, container, cmd)
+}
+
+// Chaos pauses, unpauses, stops, starts, restarts or kills (SIGKILL, no shutdown) a node's
+// container, or a service's (arcade, merkle-service, ...) when the name is a key of the
+// inventory's services with a container. flush asks a coverage-instrumented node to write its
+// counters now (SIGUSR2), so a later fault that loses the process or the VM keeps them.
+func (s *Server) Chaos(ctx context.Context, node, action string) error {
+	name, container, err := s.container(node)
+	if err != nil {
 		return err
 	}
-	var err error
 	switch action {
 	case "pause":
 		err = s.d.Runtime.Pause(ctx, container)
@@ -202,6 +240,15 @@ func (s *Server) Chaos(ctx context.Context, node, action string) error {
 		err = s.d.Runtime.Stop(ctx, container)
 	case "start":
 		err = s.d.Runtime.Start(ctx, container)
+	case "restart":
+		if err = s.d.Runtime.Stop(ctx, container); err == nil {
+			err = s.d.Runtime.Start(ctx, container)
+		}
+	case "kill":
+		s.flushCoverage(ctx, container)
+		err = s.d.Runtime.Signal(ctx, container, "KILL")
+	case "flush":
+		s.flushCoverage(ctx, container)
 	default:
 		return fmt.Errorf("unknown chaos action %q", action)
 	}
@@ -680,6 +727,7 @@ type SpendRequest struct {
 	ToScript string       `json:"toScript"` // or a locking script hex
 	Satoshis uint64       `json:"satoshis"` // 0 = all minus fee
 	Fee      uint64       `json:"fee"`
+	ZeroFee  bool         `json:"zeroFee"` // pay no fee at all (Fee 0 otherwise means the 500-sat default)
 	Outputs  int          `json:"outputs"` // split the amount over this many outputs to `To` (default 1)
 	Outs     []OutputSpec `json:"outs"`    // explicit outputs; when set, overrides To/ToScript/Satoshis/Outputs
 }
@@ -716,7 +764,7 @@ func (s *Server) Spend(ctx context.Context, req SpendRequest) (*SpendResult, err
 	if int(req.Vout) >= len(src.Outputs) {
 		return nil, fmt.Errorf("vout %d out of range", req.Vout)
 	}
-	if req.Fee == 0 {
+	if req.Fee == 0 && !req.ZeroFee {
 		req.Fee = 500
 	}
 	var outs []wallet.Output

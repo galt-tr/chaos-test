@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,5 +105,32 @@ func TestCLIOrder(t *testing.T) {
 	}
 	if got := cliOrder(""); got[0] != "podman" {
 		t.Fatalf("default: %v", got)
+	}
+}
+
+func TestSocketStartIsIdempotent(t *testing.T) {
+	// A scenario starts a node that a fault may or may not have stopped: Docker's 304 for a
+	// container already running is success, any other refusal is still an error.
+	sock := filepath.Join(t.TempDir(), "d")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Skipf("unix listen: %v", err)
+	}
+	codes := map[string]int{"/containers/up/start": http.StatusNotModified, "/containers/gone/start": http.StatusNotFound, "/containers/down/start": http.StatusNoContent}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(codes[r.URL.Path])
+	})}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	rt := newSocketRuntime(sock)
+	for _, tc := range []struct {
+		container string
+		wantErr   bool
+	}{{"up", false}, {"down", false}, {"gone", true}} {
+		err := rt.Start(context.Background(), tc.container)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("Start(%s) err = %v, want error %v", tc.container, err, tc.wantErr)
+		}
 	}
 }
