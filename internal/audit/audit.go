@@ -80,6 +80,8 @@ type ChainReport struct {
 	// BroadcasterTo is the highest height the broadcaster was compared at (0 when it was not
 	// audited or has not reached from).
 	BroadcasterTo uint32 `json:"broadcasterTo,omitempty"`
+	// NoTips names the nodes whose getchaintips failed; their stale tips are not counted.
+	NoTips []string `json:"noTips,omitempty"`
 }
 
 func (r *ChainReport) diverge(format string, a ...any) {
@@ -98,6 +100,9 @@ func (r *ChainReport) Summary() string {
 	}
 	if r.Settled > 0 {
 		s += fmt.Sprintf(", %d height(s) settled on recheck", r.Settled)
+	}
+	if len(r.NoTips) > 0 {
+		s += fmt.Sprintf(" (no getchaintips from %s)", strings.Join(r.NoTips, ", "))
 	}
 	if len(r.Listed) > 0 {
 		s += ": " + strings.Join(r.Listed, "; ")
@@ -142,6 +147,9 @@ func Chain(ctx context.Context, nodes []Node, from uint32, b *Broadcaster, settl
 		}
 		r.StaleTips += w.staleTips
 		r.DeepestFork = max(r.DeepestFork, w.deepestFork)
+		if w.noTips {
+			r.NoTips = append(r.NoTips, n.Name)
+		}
 	}
 	if highest < from {
 		return nil, fmt.Errorf("from %d is above every node's tip (highest %d)", from, highest)
@@ -363,6 +371,7 @@ type nodeWalk struct {
 	breaks      []string
 	staleTips   int
 	deepestFork uint32
+	noTips      bool // getchaintips failed: the stale tips are unknown, not zero
 }
 
 // walkAll walks every node at once: one at a time would take a header round trip per height
@@ -378,7 +387,7 @@ func walkAll(ctx context.Context, nodes []Node, from uint32) ([]nodeWalk, error)
 			defer wg.Done()
 			w, err := walk(ctx, n, from)
 			if err == nil {
-				err = forks(ctx, n, from, &w)
+				forks(ctx, n, from, &w)
 			}
 			out[i], errs[i] = w, err
 		}()
@@ -416,10 +425,15 @@ func walk(ctx context.Context, n Node, from uint32) (nodeWalk, error) {
 // forks counts the node's valid forks whose blocks reach from or above. The active tip is the
 // chain itself; an invalid tip is a block the node refused (an invalidateblock, say) and a
 // headers-only one a chain it never had the blocks for, neither a fork it followed.
-func forks(ctx context.Context, n Node, from uint32, w *nodeWalk) error {
+//
+// Stale tips only describe resolved forks, so a node that cannot answer (teranode's
+// getchaintips walks each side branch block by block and can outlast the RPC timeout after a
+// deep fork) is marked noTips instead of failing the whole audit.
+func forks(ctx context.Context, n Node, from uint32, w *nodeWalk) {
 	var tips []teranode.ChainTip
 	if err := n.RPC.Call(ctx, "getchaintips", nil, &tips); err != nil {
-		return fmt.Errorf("%s: getchaintips: %w", n.Name, err)
+		w.noTips = true
+		return
 	}
 	for _, t := range tips {
 		if (t.Status != "valid-fork" && t.Status != "valid-headers") || t.Height < from {
@@ -428,7 +442,6 @@ func forks(ctx context.Context, n Node, from uint32, w *nodeWalk) error {
 		w.staleTips++
 		w.deepestFork = max(w.deepestFork, t.BranchLen)
 	}
-	return nil
 }
 
 // Tx is a transaction to audit: its id and, when known, when it was submitted.

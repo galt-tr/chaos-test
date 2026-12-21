@@ -34,6 +34,12 @@ type Runtime interface {
 	Networks(ctx context.Context, container string) ([]string, error)
 	// Logs returns a window of the container's stdout+stderr.
 	Logs(ctx context.Context, container string, opt LogOptions) (LogResult, error)
+	// Signal sends a signal (KILL, USR2, ...) to the container's main process.
+	Signal(ctx context.Context, container, signal string) error
+	// Exec runs a command in a running container and returns its combined output and exit code.
+	Exec(ctx context.Context, container string, cmd []string) (ExecResult, error)
+	// Labels returns the labels of the container's configuration.
+	Labels(ctx context.Context, container string) (map[string]string, error)
 	Kind() string
 }
 
@@ -217,7 +223,12 @@ func (r *socketRuntime) Stop(ctx context.Context, c string) error {
 }
 
 func (r *socketRuntime) Start(ctx context.Context, c string) error {
+	// Docker answers 304 for a container already running: starting it is then a no-op, as with
+	// `docker start`, so a scenario can make sure a node is up after a fault that may have stopped it.
 	_, err := r.do(ctx, http.MethodPost, "/containers/"+c+"/start", nil)
+	if err != nil && strings.Contains(err.Error(), "HTTP 304") {
+		return nil
+	}
 	return err
 }
 
