@@ -382,7 +382,7 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 		return map[string]any{"name": e.Name, "address": e.Address, "lockingScript": e.LockingScript}, nil
 	case "spend":
 		req := api.SpendRequest{Node: x.node(str(w, "node")), TxID: str(w, "txid"), Vout: uint32(num(w, "vout", 0)), Key: str(w, "key"),
-			To: str(w, "to"), ToScript: str(w, "toScript"), Satoshis: uint64(num(w, "satoshis", 0)), Fee: uint64(num(w, "fee", 0)), Outputs: int(num(w, "outputs", 1))}
+			To: str(w, "to"), ToScript: str(w, "toScript"), Satoshis: uint64(num(w, "satoshis", 0)), Fee: uint64(num(w, "fee", 0)), ZeroFee: boolean(w, "zeroFee"), Outputs: int(num(w, "outputs", 1))}
 		// `outs` spells the outputs out one by one, which is the only way to ask for a genuine
 		// zero-satoshi output: the shorthand above splits one amount evenly and reads
 		// satoshis 0 as "all minus fee". wallet.Spend still appends the change output.
@@ -481,6 +481,14 @@ func (x *executor) action(ctx context.Context, name string, w map[string]any) (a
 	case "chaos":
 		node := x.node(str(w, "node"))
 		return map[string]any{"ok": true}, a.Chaos(ctx, node, str(w, "action"))
+	case "rpc":
+		return x.rpcAction(ctx, w)
+	case "exec":
+		return x.execAction(ctx, w)
+	case "metric":
+		return x.metricAction(ctx, w)
+	case "external_mine":
+		return x.externalMine(ctx, w)
 	case "automine":
 		// Configures the orchestrator-wide mining cadence. A scenario that needs a static
 		// chain turns it off here rather than fighting it.
@@ -686,6 +694,15 @@ func mapOf(v any) map[string]any {
 
 // ---- assertions -------------------------------------------------------------------------------
 
+// text resolves the ${...} in an assertion's message or timeout. Left as written when it does not
+// resolve, so a typo never hides the check's own detail.
+func (x *executor) text(s string) string {
+	if r, err := x.resolve(s); err == nil {
+		return fmt.Sprint(r)
+	}
+	return s
+}
+
 func (x *executor) assert(ctx context.Context, a Assertion, sinceEvent uint64) AssertResult {
 	start := time.Now()
 	res := AssertResult{Check: a.Check, Should: a.Should}
@@ -695,7 +712,8 @@ func (x *executor) assert(ctx context.Context, a Assertion, sinceEvent uint64) A
 		res.Duration = time.Since(start).String()
 		return res
 	}
-	timeout := parseDuration(a.Timeout, 30*time.Second)
+	// A timeout can be a param, e.g. "${rejoinTimeout}"; unresolved, it is the 30s default.
+	timeout := parseDuration(x.text(a.Timeout), 30*time.Second)
 	deadline := time.Now().Add(timeout)
 	var detail string
 	for {
@@ -715,7 +733,8 @@ func (x *executor) assert(ctx context.Context, a Assertion, sinceEvent uint64) A
 	}
 	res.Detail = detail
 	if a.Message != "" {
-		res.Detail = a.Message + ": " + detail
+		// A message can name results, e.g. "nothing lost (${proofs.summary})".
+		res.Detail = x.text(a.Message) + ": " + detail
 	}
 	res.Duration = time.Since(start).Round(time.Millisecond).String()
 	return res
@@ -1084,6 +1103,15 @@ func (x *executor) check(ctx context.Context, name string, w map[string]any, sin
 		}
 		return l.Seen(txid, status), detail + ", want " + status
 
+	case "metric":
+		return x.metricCheck(ctx, w, func() {
+			select {
+			case <-time.After(window):
+			case <-ctx.Done():
+			}
+		})
+	case "mempool_diff":
+		return x.mempoolDiff(ctx, w)
 	case "expr":
 		l, r := str(w, "left"), str(w, "right")
 		op := str(w, "op")
@@ -1331,4 +1359,84 @@ func arcadeTxMatches(rec *arcade.TxRecord, w map[string]any) (bool, string) {
 		return false, detail + "; " + strings.Join(problems, ", ")
 	}
 	return true, detail
+}
+
+// rpcAction calls any JSON-RPC method on a node:
+//
+//	with: { node: A, method: invalidateblock, params: ["${fork.last}"], allowError: false }
+//
+// Output: { result: <decoded JSON>, error: "<rpc error or empty>", code: <rpc error code or 0> }.
+// An RPC error fails the step unless allowError is set; with it, the step passes and the
+// error is there for an expr check (e.g. a stale mining solution that must be refused).
+func (x *executor) rpcAction(ctx context.Context, w map[string]any) (any, error) {
+	node, method := x.node(str(w, "node")), str(w, "method")
+	if method == "" {
+		return nil, errors.New("rpc: method is required")
+	}
+	client := x.e.d.Fleet.RPC(node)
+	if client == nil {
+		return nil, fmt.Errorf("rpc: no RPC client for node %q", node)
+	}
+	var params []any
+	switch p := w["params"].(type) {
+	case []any:
+		params = p
+	case nil:
+	default:
+		params = []any{p}
+	}
+	var result any
+	err := client.Call(ctx, method, params, &result)
+	out := map[string]any{"node": node, "method": method, "result": result, "error": "", "code": 0}
+	if err != nil {
+		var rpcErr *teranode.RPCError
+		if !errors.As(err, &rpcErr) {
+			return nil, err // transport failure: never an expected outcome
+		}
+		out["error"], out["code"] = rpcErr.Message, rpcErr.Code
+		if !boolean(w, "allowError") {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// execAction runs a command inside a node's or service's container:
+//
+//	with: { node: A, cmd: ["/app/teranode-cli", "resetblockassembly", "-full-reset"], allowFail: false }
+//
+// cmd may also be one string, which runs through sh -c. Output: { output, exitCode }. A
+// non-zero exit fails the step unless allowFail is set.
+func (x *executor) execAction(ctx context.Context, w map[string]any) (any, error) {
+	node := x.node(str(w, "node"))
+	var cmd []string
+	switch c := w["cmd"].(type) {
+	case []any:
+		for _, v := range c {
+			cmd = append(cmd, fmt.Sprint(v))
+		}
+	case string:
+		cmd = []string{"sh", "-c", c}
+	}
+	if len(cmd) == 0 {
+		return nil, errors.New("exec: cmd is required")
+	}
+	res, err := x.e.d.API.Exec(ctx, node, cmd)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]any{"node": node, "output": strings.TrimSpace(res.Output), "exitCode": res.ExitCode}
+	if res.ExitCode != 0 && !boolean(w, "allowFail") {
+		return out, fmt.Errorf("exec %s: exit %d: %s", strings.Join(cmd, " "), res.ExitCode, lastLines(res.Output, 5))
+	}
+	return out, nil
+}
+
+// lastLines keeps the tail of a command's output for an error message.
+func lastLines(s string, n int) string {
+	lines := strings.Split(strings.TrimSpace(s), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, " | ")
 }
