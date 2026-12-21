@@ -106,6 +106,25 @@ func TestChainLowestTipAndStaleForks(t *testing.T) {
 	}
 }
 
+// A node whose getchaintips fails (teranode can time out on it after a deep fork) is named,
+// its stale tips left uncounted, and the chain is still audited.
+func TestChainGetChainTipsFailureIsNamed(t *testing.T) {
+	slow := newChain(20, 0, "")
+	slow.fail = "getchaintips"
+	other := newChain(20, 0, "")
+	other.tips = append(other.tips, teranode.ChainTip{Height: 15, BranchLen: 2, Status: "valid-fork"})
+	r, err := Chain(context.Background(), []Node{{"a", other}, {"b", slow}}, 0, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Divergences != 0 || r.StaleTips != 1 || len(r.NoTips) != 1 || r.NoTips[0] != "b" {
+		t.Fatalf("want b named in NoTips and a's one stale tip counted, got %s", r.Summary())
+	}
+	if !strings.Contains(r.Summary(), "no getchaintips from b") {
+		t.Fatalf("summary does not name b: %s", r.Summary())
+	}
+}
+
 // A lagging node must not hide a divergence between the others above its tip (seen on the
 // multinode stack: B one block behind while A and C split at the next height).
 func TestChainLaggingNodeDoesNotHideDivergence(t *testing.T) {
